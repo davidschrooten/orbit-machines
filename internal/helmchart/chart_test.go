@@ -174,6 +174,18 @@ func TestValidateValuesInvariants(t *testing.T) {
 			name:   "disabled networkPolicy",
 			mutate: func(v *Values) { v.NetworkPolicy.Enabled = false },
 		},
+		{
+			name:   "allowClusterAPIServer enabled by default",
+			mutate: func(v *Values) { v.NetworkPolicy.AllowClusterAPIServer = true },
+		},
+		{
+			name:   "hardcoded clusterToken in values.yaml",
+			mutate: func(v *Values) { v.Orbit.ClusterToken = "omc_live_hardcoded" },
+		},
+		{
+			name:   "hardcoded s3 secretKey in values.yaml",
+			mutate: func(v *Values) { v.S3.SecretKey = "hardcoded-secret" },
+		},
 	}
 
 	for _, tc := range cases {
@@ -231,10 +243,46 @@ func TestValidateTemplatesInvariants(t *testing.T) {
 		}
 	})
 
-	t.Run("missing pods/log in rbac.yaml", func(t *testing.T) {
+	t.Run("secrets forbidden in rbac.yaml", func(t *testing.T) {
 		t.Parallel()
 		tpls := cloneTpls()
-		tpls["rbac.yaml"] = strings.ReplaceAll(tpls["rbac.yaml"], `"pods/log"`, `"other"`)
+		tpls["rbac.yaml"] += "\n  - apiGroups: [\"\"]\n    resources: [\"secrets\"]\n    verbs: [\"get\"]\n"
+		if err := validateTemplates(tpls); !errors.Is(err, ErrInvalidChart) {
+			t.Fatalf("err = %v, want ErrInvalidChart", err)
+		}
+	})
+
+	t.Run("missing persistentvolumeclaims in rbac.yaml", func(t *testing.T) {
+		t.Parallel()
+		tpls := cloneTpls()
+		tpls["rbac.yaml"] = strings.ReplaceAll(tpls["rbac.yaml"], `"persistentvolumeclaims"`, `"other"`)
+		if err := validateTemplates(tpls); !errors.Is(err, ErrInvalidChart) {
+			t.Fatalf("err = %v, want ErrInvalidChart", err)
+		}
+	})
+
+	t.Run("missing kube-system DNS scoping in networkpolicy.yaml", func(t *testing.T) {
+		t.Parallel()
+		tpls := cloneTpls()
+		tpls["networkpolicy.yaml"] = strings.ReplaceAll(tpls["networkpolicy.yaml"], "kubernetes.io/metadata.name: kube-system", "")
+		if err := validateTemplates(tpls); !errors.Is(err, ErrInvalidChart) {
+			t.Fatalf("err = %v, want ErrInvalidChart", err)
+		}
+	})
+
+	t.Run("missing IPv6 private CIDR block in networkpolicy.yaml", func(t *testing.T) {
+		t.Parallel()
+		tpls := cloneTpls()
+		tpls["networkpolicy.yaml"] = strings.ReplaceAll(tpls["networkpolicy.yaml"], "fc00::/7", "")
+		if err := validateTemplates(tpls); !errors.Is(err, ErrInvalidChart) {
+			t.Fatalf("err = %v, want ErrInvalidChart", err)
+		}
+	})
+
+	t.Run("missing automountServiceAccountToken in minio-init-job.yaml", func(t *testing.T) {
+		t.Parallel()
+		tpls := cloneTpls()
+		tpls["minio-init-job.yaml"] = strings.ReplaceAll(tpls["minio-init-job.yaml"], "automountServiceAccountToken: false", "")
 		if err := validateTemplates(tpls); !errors.Is(err, ErrInvalidChart) {
 			t.Fatalf("err = %v, want ErrInvalidChart", err)
 		}

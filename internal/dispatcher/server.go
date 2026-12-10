@@ -11,7 +11,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -27,15 +29,19 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const defaultMaxConnsPerUser = 16
+
 // ServerConfig holds dependencies for the dispatcher Server.
 type ServerConfig struct {
 	OrbitURL          string
 	ClusterToken      string
 	MaxConcurrentPods int
+	MaxConnsPerUser   int
 	TicketCodec       *ticket.Codec
 	FrameCodec        *protocol.FrameCodec
 	Orchestrator      k8s.PodOrchestrator
 	OrbitClient       orbitclient.ControlPlaneClient
+	Logger            *slog.Logger
 	Now               func() time.Time
 }
 
@@ -44,10 +50,12 @@ type Server struct {
 	orbitURL          string
 	clusterToken      string
 	maxConcurrentPods int
+	maxConnsPerUser   int
 	ticketCodec       *ticket.Codec
 	frameCodec        *protocol.FrameCodec
 	orchestrator      k8s.PodOrchestrator
 	orbitClient       orbitclient.ControlPlaneClient
+	logger            *slog.Logger
 	now               func() time.Time
 
 	mu            sync.Mutex
@@ -68,6 +76,14 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if maxPods <= 0 {
 		maxPods = 25
 	}
+	maxConns := cfg.MaxConnsPerUser
+	if maxConns <= 0 {
+		maxConns = defaultMaxConnsPerUser
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -76,10 +92,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		orbitURL:          strings.TrimRight(strings.TrimSpace(cfg.OrbitURL), "/"),
 		clusterToken:      strings.TrimSpace(cfg.ClusterToken),
 		maxConcurrentPods: maxPods,
+		maxConnsPerUser:   maxConns,
 		ticketCodec:       cfg.TicketCodec,
 		frameCodec:        cfg.FrameCodec,
 		orchestrator:      cfg.Orchestrator,
 		orbitClient:       cfg.OrbitClient,
+		logger:            logger,
 		now:               nowFn,
 		sessions:          make(map[string]map[uint64]context.CancelFunc),
 		endpoints:         make(map[string]k8s.PodEndpoint),
@@ -169,7 +187,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("action")), "shutdown") {
-		s.handleTerminalShutdown(w, r)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
@@ -182,8 +200,20 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 
 	mid, _ := claims.MachineID()
 
+	sessCtx, sessCancel := context.WithCancel(r.Context())
+	connID, allowed := s.tryRegisterActiveSession(mid, sessCancel)
+	if !allowed {
+		sessCancel()
+		http.Error(w, "too many concurrent terminal sessions", http.StatusTooManyRequests)
+		return
+	}
+	defer func() {
+		sessCancel()
+		s.unregisterActiveSession(mid, connID)
+	}()
+
 	clientConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
+		OriginPatterns: s.allowedOriginPatterns(claims),
 	})
 	if err != nil {
 		return
@@ -191,12 +221,7 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 	clientConn.SetReadLimit(64 << 20)
 	defer func() { _ = clientConn.CloseNow() }()
 
-	sessCtx, sessCancel := context.WithCancel(r.Context())
-	defer sessCancel()
-	connID := s.registerActiveSession(mid, sessCancel)
-	defer s.unregisterActiveSession(mid, connID)
-
-	effectiveOrbitURL := s.resolveEffectiveOrbitURL(claims, r)
+	effectiveOrbitURL := s.resolveEffectiveOrbitURL(claims)
 	var (
 		mcpToken  = strings.TrimSpace(claims.MCPToken)
 		repos     []protocol.RepoCredential
@@ -207,12 +232,6 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 			WorkspaceID: mid.WorkspaceID(),
 			Subject:     mid.UserID(),
 		})
-		if credErr != nil && strings.TrimSpace(claims.UserLogin) != "" && claims.UserLogin != mid.UserID() {
-			creds, credErr = s.orbitClient.MintCredentials(sessCtx, protocol.MintCredentialsRequest{
-				WorkspaceID: mid.WorkspaceID(),
-				Subject:     strings.TrimSpace(claims.UserLogin),
-			})
-		}
 		if credErr == nil {
 			if minted := strings.TrimSpace(creds.OrbitMCPToken); minted != "" {
 				mcpToken = minted
@@ -226,17 +245,27 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	podAuthToken := s.derivePodAuthToken(mid)
 	if _, err := s.orchestrator.EnsurePod(sessCtx, k8s.PodRequest{
 		MachineID:               mid,
 		WorkspaceSlug:           claims.WorkspaceSlug,
 		UserEmail:               claims.UserLogin,
 		Tier:                    claims.Tier,
 		ProfileEncryptionKeyHex: s.deriveProfileKeyHex(mid),
+		AuthToken:               podAuthToken,
 		OrbitURL:                effectiveOrbitURL,
 		OrbitMCPToken:           mcpToken,
 		RepositoriesJSON:        reposJSON,
 	}); err != nil {
-		_ = clientConn.Close(websocket.StatusTryAgainLater, err.Error())
+		s.logger.ErrorContext(sessCtx, "failed to ensure machine pod",
+			slog.String("pod", mid.PodName()),
+			slog.String("error", err.Error()),
+		)
+		reason := "unable to provision machine pod"
+		if errors.Is(err, k8s.ErrClusterCapacityReached) {
+			reason = "cluster capacity reached"
+		}
+		_ = clientConn.Close(websocket.StatusTryAgainLater, reason)
 		return
 	}
 
@@ -252,16 +281,24 @@ func (s *Server) handleTerminalWS(w http.ResponseWriter, r *http.Request) {
 		}
 	})
 	if err != nil {
+		s.logger.ErrorContext(sessCtx, "machine pod failed to become ready",
+			slog.String("pod", mid.PodName()),
+			slog.String("error", err.Error()),
+		)
 		_ = clientConn.Close(websocket.StatusInternalError, "pod failed to become ready")
 		return
 	}
 
 	s.setPodEndpoint(mid, ep)
-	s.pushPodContext(sessCtx, ep, mid, claims, effectiveOrbitURL, mcpToken, repos)
+	s.pushPodContext(sessCtx, ep, mid, claims, effectiveOrbitURL, mcpToken, repos, podAuthToken)
 
 	podWSURL := appendTabQuery(ep.WebSocketURL, r.URL.Query().Get("tab"))
-	podConn, err := dialPodWebSocket(sessCtx, podWSURL)
+	podConn, err := dialPodWebSocket(sessCtx, podWSURL, podAuthToken)
 	if err != nil {
+		s.logger.ErrorContext(sessCtx, "unable to dial pod websocket",
+			slog.String("pod", mid.PodName()),
+			slog.String("error", err.Error()),
+		)
 		_ = clientConn.Close(websocket.StatusBadGateway, "unable to dial pod websocket")
 		return
 	}
@@ -290,24 +327,64 @@ func isHTTPURL(raw string) bool {
 	return strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")
 }
 
-func isPlaceholderDispatcherOrbitURL(raw string) bool {
-	u := strings.ToLower(strings.TrimSpace(raw))
-	return u == "" || strings.Contains(u, "orbit.example.com") || strings.Contains(u, "localhost")
+func (s *Server) allowedOriginPatterns(claims ticket.Claims) []string {
+	seen := make(map[string]struct{})
+	var patterns []string
+	addPattern := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			patterns = append(patterns, p)
+		}
+	}
+
+	addURLOrigin := func(raw string) bool {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return false
+		}
+		addPattern(strings.ToLower(u.Scheme) + "://" + u.Host)
+		h := strings.ToLower(u.Hostname())
+		return h == "localhost" || h == "127.0.0.1" || h == "::1"
+	}
+
+	isLocal := strings.TrimSpace(s.orbitURL) == ""
+	if addURLOrigin(s.orbitURL) {
+		isLocal = true
+	}
+	if addURLOrigin(claims.OrbitURL) {
+		isLocal = true
+	}
+
+	if isLocal {
+		for _, p := range []string{
+			"http://localhost",
+			"http://localhost:*",
+			"https://localhost",
+			"https://localhost:*",
+			"http://127.0.0.1",
+			"http://127.0.0.1:*",
+			"https://127.0.0.1",
+			"https://127.0.0.1:*",
+		} {
+			addPattern(p)
+		}
+	}
+
+	return patterns
 }
 
-func (s *Server) resolveEffectiveOrbitURL(claims ticket.Claims, r *http.Request) string {
+func (s *Server) resolveEffectiveOrbitURL(claims ticket.Claims) string {
 	if isHTTPURL(claims.OrbitURL) {
 		return strings.TrimRight(strings.TrimSpace(claims.OrbitURL), "/")
-	}
-	if isPlaceholderDispatcherOrbitURL(s.orbitURL) && r != nil {
-		if origin := strings.TrimRight(strings.TrimSpace(r.Header.Get("Origin")), "/"); isHTTPURL(origin) {
-			return origin
-		}
 	}
 	return s.orbitURL
 }
 
-func (s *Server) pushPodContext(ctx context.Context, ep k8s.PodEndpoint, mid domain.MachineID, claims ticket.Claims, orbitURL, mcpToken string, repos []protocol.RepoCredential) {
+func (s *Server) pushPodContext(ctx context.Context, ep k8s.PodEndpoint, mid domain.MachineID, claims ticket.Claims, orbitURL, mcpToken string, repos []protocol.RepoCredential, podAuthToken string) {
 	targetURL := podEndpointURL(ep, "/api/v1/context")
 	if targetURL == "" || (mcpToken == "" && len(repos) == 0 && orbitURL == "") {
 		return
@@ -328,6 +405,9 @@ func (s *Server) pushPodContext(ctx context.Context, ep k8s.PodEndpoint, mid dom
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if podAuthToken != "" {
+		req.Header.Set("Authorization", "Bearer "+podAuthToken)
+	}
 	if resp, doErr := http.DefaultClient.Do(req); doErr == nil {
 		_ = resp.Body.Close()
 	}
@@ -349,6 +429,9 @@ func (s *Server) snapshotPodBestEffort(mid domain.MachineID) {
 	req, err := http.NewRequestWithContext(snapCtx, http.MethodPost, targetURL, nil)
 	if err != nil {
 		return
+	}
+	if podAuthToken := s.derivePodAuthToken(mid); podAuthToken != "" {
+		req.Header.Set("Authorization", "Bearer "+podAuthToken)
 	}
 	if resp, doErr := http.DefaultClient.Do(req); doErr == nil {
 		_ = resp.Body.Close()
@@ -373,10 +456,24 @@ func (s *Server) deriveProfileKeyHex(mid domain.MachineID) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-func dialPodWebSocket(ctx context.Context, wsURL string) (*websocket.Conn, error) {
+func (s *Server) derivePodAuthToken(mid domain.MachineID) string {
+	mac := hmac.New(sha256.New, ticket.DeriveSigningSecret(s.clusterToken))
+	_, _ = mac.Write([]byte("orbit-machined-pod-auth:v1:" + mid.PodName()))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func dialPodWebSocket(ctx context.Context, wsURL, podAuthToken string) (*websocket.Conn, error) {
+	var opts *websocket.DialOptions
+	if podAuthToken != "" {
+		opts = &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Authorization": []string{"Bearer " + podAuthToken},
+			},
+		}
+	}
 	var lastErr error
 	for attempt := 0; attempt < 5; attempt++ {
-		conn, _, err := websocket.Dial(ctx, wsURL, nil) //nolint:bodyclose // coder/websocket manages response body lifecycle
+		conn, _, err := websocket.Dial(ctx, wsURL, opts) //nolint:bodyclose // coder/websocket manages response body lifecycle
 		if err == nil {
 			return conn, nil
 		}
@@ -414,7 +511,11 @@ func (s *Server) handleTerminalShutdown(w http.ResponseWriter, r *http.Request) 
 	mid, _ := claims.MachineID()
 
 	if err := s.shutdownPod(mid); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.logger.ErrorContext(r.Context(), "failed to terminate machine pod",
+			slog.String("pod", mid.PodName()),
+			slog.String("error", err.Error()),
+		)
+		http.Error(w, "failed to terminate machine session", http.StatusInternalServerError)
 		return
 	}
 
@@ -428,19 +529,29 @@ func (s *Server) handleTerminalShutdown(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeBearer(r) {
+	isAdmin, claims, ok := s.authenticateDeleteBearer(r)
+	if !ok {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
 
 	mid, err := domain.NewMachineID(r.PathValue("ws_id"), r.PathValue("sub"))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(w, "invalid machine identifier", http.StatusBadRequest)
+		return
+	}
+
+	if !isAdmin && (claims.WorkspaceID != mid.WorkspaceID() || claims.Subject != mid.UserID()) {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
 	if err := s.shutdownPod(mid); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		s.logger.ErrorContext(r.Context(), "failed to delete machine session",
+			slog.String("pod", mid.PodName()),
+			slog.String("error", err.Error()),
+		)
+		http.Error(w, "failed to terminate machine session", http.StatusInternalServerError)
 		return
 	}
 
@@ -453,37 +564,33 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) authorizeBearer(r *http.Request) bool {
+func (s *Server) authenticateDeleteBearer(r *http.Request) (isAdmin bool, claims ticket.Claims, ok bool) {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	const prefix = "Bearer "
 	if !strings.HasPrefix(auth, prefix) {
-		return false
+		return false, ticket.Claims{}, false
 	}
 	got := strings.TrimSpace(auth[len(prefix):])
 	if got == "" {
-		return false
+		return false, ticket.Claims{}, false
 	}
 	if subtle.ConstantTimeCompare([]byte(got), []byte(s.clusterToken)) == 1 {
-		return true
+		return true, ticket.Claims{}, true
 	}
 	signingSecret := ticket.DeriveSigningSecret(s.clusterToken)
 	derivedRawURL := base64.RawURLEncoding.EncodeToString(signingSecret)
 	if subtle.ConstantTimeCompare([]byte(got), []byte(derivedRawURL)) == 1 {
-		return true
+		return true, ticket.Claims{}, true
 	}
 	derivedURL := base64.URLEncoding.EncodeToString(signingSecret)
 	if subtle.ConstantTimeCompare([]byte(got), []byte(derivedURL)) == 1 {
-		return true
+		return true, ticket.Claims{}, true
 	}
-	sum := sha256.Sum256([]byte(s.clusterToken))
-	tokenDigest := hex.EncodeToString(sum[:])
-	if subtle.ConstantTimeCompare([]byte(got), []byte(tokenDigest)) == 1 {
-		return true
+	verified, err := s.ticketCodec.Verify(got, s.now())
+	if err == nil {
+		return false, verified, true
 	}
-	if _, err := s.ticketCodec.Verify(got, s.now()); err == nil {
-		return true
-	}
-	return false
+	return false, ticket.Claims{}, false
 }
 
 func (s *Server) setPodEndpoint(mid domain.MachineID, ep k8s.PodEndpoint) {
@@ -492,17 +599,20 @@ func (s *Server) setPodEndpoint(mid domain.MachineID, ep k8s.PodEndpoint) {
 	s.endpoints[mid.PodName()] = ep
 }
 
-func (s *Server) registerActiveSession(mid domain.MachineID, cancel context.CancelFunc) uint64 {
+func (s *Server) tryRegisterActiveSession(mid domain.MachineID, cancel context.CancelFunc) (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	key := mid.PodName()
+	if len(s.sessions[key]) >= s.maxConnsPerUser {
+		return 0, false
+	}
 	s.nextSessionID++
 	connID := s.nextSessionID
-	key := mid.PodName()
 	if s.sessions[key] == nil {
 		s.sessions[key] = make(map[uint64]context.CancelFunc)
 	}
 	s.sessions[key][connID] = cancel
-	return connID
+	return connID, true
 }
 
 func (s *Server) unregisterActiveSession(mid domain.MachineID, connID uint64) {

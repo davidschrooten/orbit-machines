@@ -111,6 +111,7 @@ func defaultServeRunner(logOut io.Writer) ServeRunner {
 			FrameCodec:        frameCodec,
 			Orchestrator:      orchestrator,
 			OrbitClient:       orbitClient,
+			Logger:            logger,
 		})
 		if err != nil {
 			return err
@@ -123,6 +124,8 @@ func defaultServeRunner(logOut io.Writer) ServeRunner {
 		httpSrv := &http.Server{
 			Handler:           srv.Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 		}
 
 		logger.InfoContext(ctx, "orbit-dispatcher listening",

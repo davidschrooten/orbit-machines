@@ -259,14 +259,17 @@ func validateValues(v Values) error {
 	if v.Machined.DefaultCPU == "" || v.Machined.DefaultMemory == "" || v.Machined.WorkspaceStorage == "" || v.Machined.NixStoreStorage == "" {
 		return fmt.Errorf("%w: machined defaultCPU, defaultMemory, workspaceStorage, and nixStoreStorage are required", ErrInvalidChart)
 	}
-	if strings.TrimSpace(v.Orbit.URL) == "" || strings.TrimSpace(v.Orbit.ClusterID) == "" || strings.TrimSpace(v.Orbit.ClusterToken) == "" {
-		return fmt.Errorf("%w: orbit.url, orbit.clusterId, and orbit.clusterToken defaults are required", ErrInvalidChart)
+	if strings.TrimSpace(v.Orbit.URL) == "" || strings.TrimSpace(v.Orbit.ClusterID) == "" {
+		return fmt.Errorf("%w: orbit.url and orbit.clusterId defaults are required", ErrInvalidChart)
+	}
+	if strings.TrimSpace(v.Orbit.ClusterToken) != "" || strings.TrimSpace(v.S3.AccessKey) != "" || strings.TrimSpace(v.S3.SecretKey) != "" {
+		return fmt.Errorf("%w: default values.yaml must not contain hardcoded clusterToken or S3 credentials", ErrInvalidChart)
 	}
 	if !v.S3.UsePathStyle || v.S3.VaultBucket != "orbit-vaults" || v.S3.GitWipBucket != "orbit-git-wip" || v.S3.NixCacheBucket != "orbit-nix-cache" || !v.S3.Minio.Enabled {
 		return fmt.Errorf("%w: s3 defaults must enable usePathStyle, minio, and standard bucket names", ErrInvalidChart)
 	}
-	if !v.NetworkPolicy.Enabled || !v.NetworkPolicy.AllowClusterAPIServer {
-		return fmt.Errorf("%w: networkPolicy.enabled and networkPolicy.allowClusterAPIServer must default to true", ErrInvalidChart)
+	if !v.NetworkPolicy.Enabled || v.NetworkPolicy.AllowClusterAPIServer {
+		return fmt.Errorf("%w: networkPolicy.enabled must default to true and networkPolicy.allowClusterAPIServer must default to false", ErrInvalidChart)
 	}
 	return nil
 }
@@ -288,7 +291,10 @@ func validateTemplates(tpls map[string]string) error {
 	if strings.Contains(rbac, "ClusterRole") {
 		return fmt.Errorf("%w: rbac.yaml must be namespace-scoped Role/RoleBinding, not ClusterRole", ErrInvalidChart)
 	}
-	for _, res := range []string{`"pods"`, `"pods/log"`, `"persistentvolumeclaims"`, `"secrets"`} {
+	if strings.Contains(rbac, `"secrets"`) {
+		return fmt.Errorf("%w: rbac.yaml must not grant access to secrets", ErrInvalidChart)
+	}
+	for _, res := range []string{`"pods"`, `"persistentvolumeclaims"`} {
 		if !strings.Contains(rbac, res) {
 			return fmt.Errorf("%w: rbac.yaml missing resource %s", ErrInvalidChart, res)
 		}
@@ -300,10 +306,16 @@ func validateTemplates(tpls map[string]string) error {
 		"app.kubernetes.io/component: dispatcher",
 		"port: 8080",
 		"port: 53",
+		"kubernetes.io/metadata.name: kube-system",
 		"port: 9000",
 		"port: 443",
 		"port: 22",
 		"169.254.169.254/32",
+		"169.254.0.0/16",
+		"100.64.0.0/10",
+		"fc00::/7",
+		"fe80::/10",
+		"fd00:ec2::254/128",
 	} {
 		if !strings.Contains(netpol, token) {
 			return fmt.Errorf("%w: networkpolicy.yaml missing %q", ErrInvalidChart, token)
@@ -311,7 +323,14 @@ func validateTemplates(tpls map[string]string) error {
 	}
 
 	minioJob := tpls["minio-init-job.yaml"]
-	for _, token := range []string{"vaultBucket", "gitWipBucket", "nixCacheBucket", "post-install,post-upgrade"} {
+	for _, token := range []string{
+		"vaultBucket",
+		"gitWipBucket",
+		"nixCacheBucket",
+		"post-install,post-upgrade",
+		"automountServiceAccountToken: false",
+		"RuntimeDefault",
+	} {
 		if !strings.Contains(minioJob, token) {
 			return fmt.Errorf("%w: minio-init-job.yaml missing %q", ErrInvalidChart, token)
 		}

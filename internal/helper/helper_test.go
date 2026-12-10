@@ -122,7 +122,7 @@ func TestManager_ContextPersistenceReposCloneFlakeToolsAndSave(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(env.sh): %v", err)
 	}
-	if !strings.Contains(string(envBytes), `export ORBIT_MCP_TOKEN="omcp_secret_123"`) || !strings.Contains(string(envBytes), "export GIT_TERMINAL_PROMPT=0") || !strings.Contains(string(envBytes), "export GIT_SSH_COMMAND=") {
+	if !strings.Contains(string(envBytes), `export ORBIT_MCP_TOKEN='omcp_secret_123'`) || !strings.Contains(string(envBytes), "export GIT_TERMINAL_PROMPT=0") || !strings.Contains(string(envBytes), "export GIT_SSH_COMMAND=") {
 		t.Fatalf("env.sh missing expected exports:\n%s", string(envBytes))
 	}
 
@@ -254,10 +254,13 @@ func TestManager_GitAndSSHKeyPersistenceAndRestoration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile(.gitconfig): %v", err)
 	}
-	for _, needle := range []string{"# orbit-git-ssh: v1", "defaultBranch = main", "rebase = false", "directory = *", "sshCommand = ssh -i ", "insteadOf = https://github.com/"} {
+	for _, needle := range []string{"# orbit-git-ssh: v1", "defaultBranch = main", "rebase = false", "directory = /home/orbit/workspace/*", "sshCommand = ssh -i ", "insteadOf = https://github.com/"} {
 		if !strings.Contains(string(initialGitCfg), needle) {
 			t.Fatalf(".gitconfig missing %q:\n%s", needle, string(initialGitCfg))
 		}
+	}
+	if strings.Contains(string(initialGitCfg), "directory = *") {
+		t.Fatalf(".gitconfig must not contain wildcard safe.directory = *:\n%s", string(initialGitCfg))
 	}
 
 	// Verify legacy .gitconfig without # orbit-git-ssh: v1 gets upgraded by EnsureGitAndSSH
@@ -651,26 +654,33 @@ func TestManager_EdgeCasesAndDefaultCloner(t *testing.T) {
 		t.Fatalf("expected partial SaveContext to preserve existing fields, got %+v", mergedCtx)
 	}
 
-	// Real defaultGitCloner against a local git repository + failing clone URL
+	// Real defaultGitCloner against a local dumb-HTTP bare git server + failing clone URL
 	srcRepo := filepath.Join(t.TempDir(), "src-repo")
+	bareRepo := filepath.Join(t.TempDir(), "bare-repo.git")
 	_ = os.MkdirAll(srcRepo, 0o755)
+	_ = exec.Command("git", "init", "--bare", "-b", "main", bareRepo).Run()
 	_ = exec.Command("git", "init", "-b", "main", srcRepo).Run()
 	_ = exec.Command("git", "-C", srcRepo, "config", "user.email", "test@acme.dev").Run()
 	_ = exec.Command("git", "-C", srcRepo, "config", "user.name", "test").Run()
 	_ = os.WriteFile(filepath.Join(srcRepo, "README.md"), []byte("# test\n"), 0o644)
 	_ = exec.Command("git", "-C", srcRepo, "add", ".").Run()
 	_ = exec.Command("git", "-C", srcRepo, "commit", "-m", "init").Run()
+	_ = exec.Command("git", "-C", srcRepo, "push", bareRepo, "main").Run()
+	_ = exec.Command("git", "-C", bareRepo, "update-server-info").Run()
+
+	gitHTTPSrv := httptest.NewServer(http.FileServer(http.Dir(bareRepo)))
+	defer gitHTTPSrv.Close()
 
 	_ = emptyMgr.SaveContext(helper.OrbitContext{
 		Repositories: []protocol.RepoCredential{
-			{Name: "cloned-from-local", CloneURL: srcRepo, DefaultBranch: "main", GitToken: "tok_for_local_path"},
+			{Name: "cloned-from-local", CloneURL: gitHTTPSrv.URL, DefaultBranch: "main", GitToken: "tok_for_local_path"},
 		},
 	})
 	if _, err := emptyMgr.CloneRepositories(ctx, helper.CloneOptions{CloneAll: true}); err != nil {
 		t.Fatalf("defaultGitCloner real clone: %v", err)
 	}
 	if _, err := emptyMgr.CloneRepositories(ctx, helper.CloneOptions{NamesOrURLs: []string{"/nonexistent/git/repo/path"}}); err == nil {
-		t.Fatalf("expected error when defaultGitCloner fails")
+		t.Fatalf("expected error when defaultGitCloner rejects local filesystem path")
 	}
 	if _, err := emptyMgr.CloneRepositories(ctx, helper.CloneOptions{NamesOrURLs: []string{"", "bare-repo-name"}}); err == nil {
 		t.Fatalf("expected error for bare-repo-name")
@@ -1161,5 +1171,117 @@ func TestBuildMCPServerURL_SyncToolMCPConfigs_AndPlaceholderResolution(t *testin
 	}
 	if !strings.Contains(string(repoMCPBytes), wantMCPURL) || !strings.Contains(string(repoMCPBytes), `"other"`) {
 		t.Fatalf("expected repo .mcp.json to be repaired to %s and preserve 'other', got:\n%s", wantMCPURL, string(repoMCPBytes))
+	}
+}
+
+func TestManager_SecurityHardening(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	homeDir := filepath.Join(t.TempDir(), "home")
+	workDir := filepath.Join(homeDir, "workspace")
+
+	mgr, err := helper.NewManager(helper.Config{
+		HomeDir:       homeDir,
+		WorkDir:       workDir,
+		ToolInstaller: helper.NoopToolInstaller,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// 1. CloneRepositories rejects unsafe repo.Name traversal segments.
+	for _, badName := range []string{"../escape", "nested/repo", `bad\repo`, "..", "."} {
+		_ = mgr.SaveContext(helper.OrbitContext{
+			Repositories: []protocol.RepoCredential{
+				{Name: badName, CloneURL: "https://github.com/acme/safe.git"},
+			},
+		})
+		if _, err := mgr.CloneRepositories(ctx, helper.CloneOptions{CloneAll: true}); !errors.Is(err, domain.ErrInvalidConfig) {
+			t.Errorf("CloneRepositories(Name=%q) err = %v, want ErrInvalidConfig", badName, err)
+		}
+	}
+
+	// 2. defaultGitCloner rejects flag-injected URLs, disallowed schemes, SSH option injection, and flag branches.
+	for _, badURL := range []string{
+		"--upload-pack=touch /tmp/pwn",
+		"-oProxyCommand=id",
+		"ext::sh -c id",
+		"file:///etc/passwd",
+		"/tmp/local-repo",
+		"git@-oProxyCommand=id:acme/repo.git",
+	} {
+		_ = mgr.SaveContext(helper.OrbitContext{
+			Repositories: []protocol.RepoCredential{
+				{Name: "safe-name", CloneURL: badURL},
+			},
+		})
+		if _, err := mgr.CloneRepositories(ctx, helper.CloneOptions{CloneAll: true}); !errors.Is(err, domain.ErrInvalidConfig) {
+			t.Errorf("CloneRepositories(CloneURL=%q) err = %v, want ErrInvalidConfig", badURL, err)
+		}
+	}
+	_ = mgr.SaveContext(helper.OrbitContext{
+		Repositories: []protocol.RepoCredential{
+			{Name: "safe-branch-test", CloneURL: "https://github.com/acme/safe.git", DefaultBranch: "--upload-pack=id"},
+		},
+	})
+	if _, err := mgr.CloneRepositories(ctx, helper.CloneOptions{CloneAll: true}); !errors.Is(err, domain.ErrInvalidConfig) {
+		t.Errorf("CloneRepositories(DefaultBranch=--upload-pack=id) err = %v, want ErrInvalidConfig", err)
+	}
+
+	// 3. ConfigureGit rejects CR/LF section injection into .gitconfig.
+	for _, tc := range [][3]string{
+		{"Alice\n[core]\n\tsshCommand = id", "alice@acme.dev", "main"},
+		{"Alice", "alice@acme.dev\r\n[core]\n\tfsmonitor = id", "main"},
+		{"Alice", "alice@acme.dev", "main\n[alias]\n\tco = !id"},
+	} {
+		if err := mgr.ConfigureGit(tc[0], tc[1], tc[2]); !errors.Is(err, domain.ErrInvalidConfig) {
+			t.Errorf("ConfigureGit(%q, %q, %q) err = %v, want ErrInvalidConfig", tc[0], tc[1], tc[2], err)
+		}
+	}
+
+	// 4. writeEnvSh POSIX single-quotes exported values so $(...) / backticks / $VAR cannot execute when sourced.
+	markerFile := filepath.Join(t.TempDir(), "should-not-exist")
+	evilToken := "$(touch " + markerFile + ")`touch " + markerFile + "`'quoted'$HOME"
+	if err := mgr.SaveContext(helper.OrbitContext{
+		OrbitURL:      "https://orbit.acme.dev",
+		OrbitMCPToken: evilToken,
+		WorkspaceSlug: "acme",
+	}); err != nil {
+		t.Fatalf("SaveContext: %v", err)
+	}
+	envPath := filepath.Join(homeDir, ".config", "orbit", "env.sh")
+	shOut, err := exec.Command("/bin/sh", "-c", `. "$1" && printf '%s' "$ORBIT_MCP_TOKEN"`, "--", envPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("sourcing env.sh failed: %v (%s)", err, string(shOut))
+	}
+	if string(shOut) != evilToken {
+		t.Fatalf("sourced ORBIT_MCP_TOKEN = %q, want literal %q", string(shOut), evilToken)
+	}
+	if _, statErr := os.Stat(markerFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("command substitution executed when sourcing env.sh!")
+	}
+
+	// 5. AddConfigurationNixPackages and InitFlake reject Nix expression injection payloads.
+	for _, badPkg := range []string{
+		`git ]; (builtins.exec ["id"]) [`,
+		"foo;bar",
+		"$(id)",
+		"pkg..bad",
+		".leading",
+	} {
+		if err := mgr.AddConfigurationNixPackages([]string{badPkg}); !errors.Is(err, domain.ErrInvalidConfig) {
+			t.Errorf("AddConfigurationNixPackages(%q) err = %v, want ErrInvalidConfig", badPkg, err)
+		}
+		if err := mgr.InitFlake(ctx, filepath.Join(workDir, "inj-test"), []string{badPkg}); !errors.Is(err, domain.ErrInvalidConfig) {
+			t.Errorf("InitFlake(%q) err = %v, want ErrInvalidConfig", badPkg, err)
+		}
+	}
+
+	// 6. SearchNixPackages rejects queries starting with '-'.
+	for _, badQuery := range []string{"-f", "--expr", " --impure"} {
+		if _, err := mgr.SearchNixPackages(ctx, badQuery); !errors.Is(err, domain.ErrInvalidConfig) {
+			t.Errorf("SearchNixPackages(%q) err = %v, want ErrInvalidConfig", badQuery, err)
+		}
 	}
 }

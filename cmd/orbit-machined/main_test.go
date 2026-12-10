@@ -270,3 +270,52 @@ func TestMachinedCLI_SeedNixReadOnlyStorePermissions(t *testing.T) {
 		})
 	}
 }
+
+func TestMachined_StripsSensitiveDaemonEnvFromChildPTY(t *testing.T) {
+	baseEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"ORBIT_MACHINED_AUTH_TOKEN=super-secret-pod-auth-token",
+		"ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		"ORBIT_URL=https://orbit.acme.dev",
+	}
+
+	filtered := filteredChildEnv(baseEnv)
+	for _, entry := range filtered {
+		if strings.HasPrefix(entry, "ORBIT_MACHINED_AUTH_TOKEN=") {
+			t.Fatalf("filteredChildEnv leaked ORBIT_MACHINED_AUTH_TOKEN")
+		}
+		if strings.HasPrefix(entry, "ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY=") {
+			t.Fatalf("filteredChildEnv leaked ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY")
+		}
+	}
+	if len(filtered) != 2 {
+		t.Fatalf("filteredChildEnv len = %d, want 2 (%v)", len(filtered), filtered)
+	}
+
+	// Verify serve boot unsets sensitive daemon env vars from process environment.
+	tmpHome := filepath.Join(t.TempDir(), "orbit-home")
+	tmpWork := filepath.Join(tmpHome, "workspace")
+	t.Setenv("ORBIT_MACHINED_HOME_DIR", tmpHome)
+	t.Setenv("ORBIT_MACHINED_AUTH_TOKEN", "pod-secret-token-xyz")
+	t.Setenv("ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	var out, errOut bytes.Buffer
+	code := run(ctx, []string{
+		"serve",
+		"--listen-addr=127.0.0.1:0",
+		"--workspace-id=ws_env",
+		"--user-id=usr_env",
+		"--work-dir=" + tmpWork,
+	}, &out, &errOut, Runners{})
+	if code != 0 {
+		t.Fatalf("run(serve) code = %d, stderr = %s", code, errOut.String())
+	}
+	if got := os.Getenv("ORBIT_MACHINED_AUTH_TOKEN"); got != "" {
+		t.Fatalf("expected ORBIT_MACHINED_AUTH_TOKEN to be unset after serve boot, got %q", got)
+	}
+	if got := os.Getenv("ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY"); got != "" {
+		t.Fatalf("expected ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY to be unset after serve boot, got %q", got)
+	}
+}

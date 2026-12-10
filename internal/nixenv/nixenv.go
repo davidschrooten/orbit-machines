@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -18,6 +19,14 @@ import (
 
 // ErrInvalidStorePath is returned when a store path does not reside under /nix/store/.
 var ErrInvalidStorePath = errors.New("invalid nix store path")
+
+var validNixPackageRe = regexp.MustCompile(`^[a-zA-Z0-9_+-]+(\.[a-zA-Z0-9_+-]+)*$`)
+
+// IsValidPackageName reports whether pkg is a safe Nixpkgs attribute path suitable
+// for interpolation into Nix source files.
+func IsValidPackageName(pkg string) bool {
+	return validNixPackageRe.MatchString(strings.TrimSpace(pkg))
+}
 
 type devEnvDocument struct {
 	Variables map[string]struct {
@@ -115,16 +124,21 @@ func DetectStacks(repoDir string) ([]string, error) {
 }
 
 // GenerateFlakeNix renders a multi-system flake.nix with a mkShell devShell containing packages.
+// Package names that do not match IsValidPackageName are rejected and omitted to prevent
+// Nix expression injection.
 func GenerateFlakeNix(description string, packages []string) string {
 	desc := strings.TrimSpace(description)
 	if desc == "" {
 		desc = "Orbit workspace development environment"
 	}
+	desc = strings.ReplaceAll(desc, "${", `\${`)
 
 	var pkgLines strings.Builder
 	for _, pkg := range packages {
 		trimmed := strings.TrimSpace(pkg)
-		if trimmed != "" {
+		trimmed = strings.TrimPrefix(trimmed, "pkgs.")
+		trimmed = strings.TrimPrefix(trimmed, "nixpkgs.")
+		if trimmed != "" && IsValidPackageName(trimmed) {
 			pkgLines.WriteString("            pkgs." + trimmed + "\n")
 		}
 	}

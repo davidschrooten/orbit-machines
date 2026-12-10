@@ -144,6 +144,10 @@ func collectStorePaths(args []string, envOutPaths string) []string {
 func defaultServeRunner(logOut io.Writer) func(context.Context, config.MachinedConfig) error {
 	return func(ctx context.Context, cfg config.MachinedConfig) error {
 		logger := slog.New(slog.NewJSONHandler(logOut, nil))
+		authToken := strings.TrimSpace(os.Getenv("ORBIT_MACHINED_AUTH_TOKEN"))
+		// Remove sensitive daemon secrets from process env so subprocesses and shells cannot inherit them.
+		_ = os.Unsetenv("ORBIT_MACHINED_AUTH_TOKEN")
+		_ = os.Unsetenv("ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY")
 		homeDir := resolveHomeDir(cfg.WorkDir)
 
 		var vault *storage.ProfileVault
@@ -198,6 +202,7 @@ func defaultServeRunner(logOut io.Writer) func(context.Context, config.MachinedC
 
 		wsSrv, err := tui.NewWSServer(tui.WSServerConfig{
 			WorkspaceDir: cfg.WorkDir,
+			AuthToken:    authToken,
 			ShellSpawner: func(spawnCtx context.Context, tabID string, cols, rows int) (*pty.Pane, error) {
 				return spawnShellPane(spawnCtx, homeDir, cfg.WorkDir, tabID, "Starship Shell ("+tabID+")", cols, rows), nil
 			},
@@ -224,6 +229,8 @@ func defaultServeRunner(logOut io.Writer) func(context.Context, config.MachinedC
 		httpSrv := &http.Server{
 			Handler:           wsSrv.Handler(),
 			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    64 << 10,
 		}
 
 		logger.InfoContext(ctx, "orbit-machined listening",
@@ -310,7 +317,7 @@ func spawnShellPane(ctx context.Context, homeDir, workDir, id, title string, col
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		dir = os.TempDir()
 	}
-	env := append(os.Environ(),
+	env := append(filteredChildEnv(os.Environ()),
 		"HOME="+homeDir,
 		"XDG_CONFIG_HOME="+filepath.Join(homeDir, ".config"),
 		"XDG_DATA_HOME="+filepath.Join(homeDir, ".local", "share"),
@@ -338,6 +345,19 @@ func spawnShellPane(ctx context.Context, homeDir, workDir, id, title string, col
 		return pty.NewVirtualPane(id, title, cols, rows)
 	}
 	return pane
+}
+
+func filteredChildEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "ORBIT_MACHINED_AUTH_TOKEN", "ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY":
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 func defaultHookUploadRunner(logOut io.Writer) func(context.Context, []string) error {

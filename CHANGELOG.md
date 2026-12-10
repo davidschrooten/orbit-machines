@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## 0.2.1 — 2026-12-10
+
+### Security
+
+- **Machine Pod Isolation & Per-Pod Authentication (`internal/k8s`, `internal/dispatcher`, `internal/tui`, `cmd/orbit-machined`)**:
+  - Added `app.kubernetes.io/component: machine-pod` to `BuildPodManifest` labels so `charts/orbit-machines/templates/networkpolicy.yaml` isolates every Machine Pod.
+  - Added HMAC-derived per-pod Bearer authentication (`ORBIT_MACHINED_AUTH_TOKEN`) verified in constant time on `orbit-machined` endpoints and scrubbed daemon secrets (`ORBIT_MACHINED_AUTH_TOKEN`, `ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY`) from child PTY environments.
+- **Session Termination IDOR, CSWSH & DoS Protections (`internal/dispatcher`, `internal/tui`, `cmd/orbit-dispatcher`, `cmd/orbit-machined`)**:
+  - Enforced strict `(ws_id, sub)` claim binding on session-ticket `DELETE /api/v1/sessions/{ws_id}/{sub}` requests, removed `tokenDigest` admin auth and `GET ?action=shutdown`, enforced WebSocket `OriginPatterns`, removed untrusted `Origin` reflection into `ORBIT_URL`, and redacted internal error details from client responses.
+  - Added per-user concurrent WebSocket caps (`16`), per-pod active tab caps (`16`), multipart upload caps (`50 MiB`), HTTP `IdleTimeout`/`MaxHeaderBytes`, and symlink/dotfile/ANSI filename guards on file uploads.
+- **Archive, Git, Nix & Helm Hardening (`internal/storage`, `internal/gitwip`, `internal/domain`, `internal/helper`, `internal/nixenv`, `internal/shellinit`, `charts/orbit-machines`)**:
+  - Bounded zstd decoder memory (`64 MiB`), HTTP downloads (`256 MiB`), tar entry counts/bytes, profile whitelist enforcement, and symlink containment across `ProfileVault` and `gitwip.Bundler`.
+  - Added `--` option terminators, strict URL/repo/Nix package validation, POSIX single-quoting in `env.sh`, newline stripping in `.gitconfig`, random temp files in `aiconfig`, and removed blanket `direnv` workspace auto-trust.
+  - Removed `secrets`/`pods/log` from dispatcher RBAC, defaulted `allowClusterAPIServer: false`, removed default placeholder secrets from `values.yaml`, restricted DNS egress to `kube-system`, blocked IMDS/CGNAT/IPv6 private CIDRs, and added `automountServiceAccountToken: false` + `seccompProfile: RuntimeDefault` to MinIO pods.
+
 ## 0.2.0 — 2026-11-10
 
 ### Added

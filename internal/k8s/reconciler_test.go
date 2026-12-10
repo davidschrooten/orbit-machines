@@ -62,6 +62,7 @@ func TestBuildPodManifest_SecurityAndTierSpecs(t *testing.T) {
 				UserEmail:               "alice@example.com",
 				Tier:                    tc.tier,
 				ProfileEncryptionKeyHex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				AuthToken:               "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
 				OrbitURL:                "https://orbit.acme.dev",
 				OrbitMCPToken:           "omcp_tok_123",
 				RepositoriesJSON:        `[{"name":"orbit","clone_url":"https://github.com/acme/orbit.git"}]`,
@@ -76,6 +77,9 @@ func TestBuildPodManifest_SecurityAndTierSpecs(t *testing.T) {
 			}
 			if manifest.Metadata.Namespace != "orbit-machines" {
 				t.Fatalf("Namespace = %q, want orbit-machines", manifest.Metadata.Namespace)
+			}
+			if manifest.Metadata.Labels[k8s.LabelAppComponent] != "machine-pod" {
+				t.Fatalf("component label = %q, want machine-pod", manifest.Metadata.Labels[k8s.LabelAppComponent])
 			}
 			if manifest.Metadata.Labels[k8s.LabelWorkspaceID] != "ws_01HXYZ" {
 				t.Fatalf("workspace label = %q, want ws_01HXYZ", manifest.Metadata.Labels[k8s.LabelWorkspaceID])
@@ -121,11 +125,12 @@ func TestBuildPodManifest_SecurityAndTierSpecs(t *testing.T) {
 				envMap[e.Name] = e.Value
 			}
 			for k, wantVal := range map[string]string{
-				"ORBIT_URL":               "https://orbit.acme.dev",
-				"ORBIT_MCP_TOKEN":         "omcp_tok_123",
-				"ORBIT_WORKSPACE_SLUG":    "acme",
-				"ORBIT_USER_EMAIL":        "alice@example.com",
-				"ORBIT_REPOSITORIES_JSON": `[{"name":"orbit","clone_url":"https://github.com/acme/orbit.git"}]`,
+				"ORBIT_MACHINED_AUTH_TOKEN": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+				"ORBIT_URL":                 "https://orbit.acme.dev",
+				"ORBIT_MCP_TOKEN":           "omcp_tok_123",
+				"ORBIT_WORKSPACE_SLUG":      "acme",
+				"ORBIT_USER_EMAIL":          "alice@example.com",
+				"ORBIT_REPOSITORIES_JSON":   `[{"name":"orbit","clone_url":"https://github.com/acme/orbit.git"}]`,
 			} {
 				if envMap[k] != wantVal {
 					t.Fatalf("container env %s = %q, want %q", k, envMap[k], wantVal)

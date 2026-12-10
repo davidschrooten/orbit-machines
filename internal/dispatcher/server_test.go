@@ -536,15 +536,31 @@ func TestServer_MultiTabConcurrencyAndShutdownVariants(t *testing.T) {
 	}
 
 	// 3. Test authorizeBearer variants on DELETE /api/v1/sessions/{ws_id}/{sub}:
-	//    - derived signing_secret (base64url)
-	//    - token_digest (sha256 hex)
-	//    - valid signed ticket
+	//    - derived signing_secret (base64url) -> 200
+	//    - raw cluster token -> 200
+	//    - valid signed ticket matching ws_id+sub -> 200
+	//    - token_digest (sha256 hex) -> 401 (rejected!)
 	mid, _ := domain.NewMachineID("ws_multitab", "usr_multitab")
 	signingSecretB64 := base64.RawURLEncoding.EncodeToString(ticket.DeriveSigningSecret(testClusterToken))
 	sum := sha256.Sum256([]byte(testClusterToken))
 	tokenDigestHex := hex.EncodeToString(sum[:])
 
-	for _, bearer := range []string{signingSecretB64, tokenDigestHex, signedTicket} {
+	_, _ = fakeK8s.EnsurePod(ctx, k8s.PodRequest{MachineID: mid, Tier: domain.TierStandard})
+	digestReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, gwSrv.URL+"/api/v1/sessions/ws_multitab/usr_multitab", nil)
+	digestReq.Header.Set("Authorization", "Bearer "+tokenDigestHex)
+	digestResp, doErr := http.DefaultClient.Do(digestReq)
+	if doErr != nil {
+		t.Fatalf("DELETE session with tokenDigestHex: %v", doErr)
+	}
+	_ = digestResp.Body.Close()
+	if digestResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("DELETE session with tokenDigestHex status = %d, want 401", digestResp.StatusCode)
+	}
+	if active, _ := fakeK8s.ListActivePods(ctx); len(active) != 1 {
+		t.Fatalf("expected pod NOT deleted when using tokenDigestHex")
+	}
+
+	for _, bearer := range []string{testClusterToken, signingSecretB64, signedTicket} {
 		_, _ = fakeK8s.EnsurePod(ctx, k8s.PodRequest{MachineID: mid, Tier: domain.TierStandard})
 		req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, gwSrv.URL+"/api/v1/sessions/ws_multitab/usr_multitab", nil)
 		req.Header.Set("Authorization", "Bearer "+bearer)
@@ -561,8 +577,23 @@ func TestServer_MultiTabConcurrencyAndShutdownVariants(t *testing.T) {
 		}
 	}
 
-	// 4. Test direct ticket-authenticated shutdown on DELETE /ws/terminal?ticket=... and POST /ws/terminal?action=shutdown.
-	for _, method := range []string{http.MethodDelete, http.MethodPost, http.MethodGet} {
+	// 4. Test direct ticket-authenticated shutdown on DELETE /ws/terminal and POST /ws/terminal,
+	//    and verify GET /ws/terminal?action=shutdown is rejected with 405 Method Not Allowed.
+	_, _ = fakeK8s.EnsurePod(ctx, k8s.PodRequest{MachineID: mid, Tier: domain.TierStandard})
+	getShutReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, gwSrv.URL+"/ws/terminal?ticket="+signedTicket+"&action=shutdown", nil)
+	getShutResp, err := http.DefaultClient.Do(getShutReq)
+	if err != nil {
+		t.Fatalf("GET /ws/terminal?action=shutdown: %v", err)
+	}
+	_ = getShutResp.Body.Close()
+	if getShutResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /ws/terminal?action=shutdown status = %d, want 405", getShutResp.StatusCode)
+	}
+	if active, _ := fakeK8s.ListActivePods(ctx); len(active) != 1 {
+		t.Fatalf("expected pod NOT deleted on GET /ws/terminal?action=shutdown")
+	}
+
+	for _, method := range []string{http.MethodDelete, http.MethodPost} {
 		_, _ = fakeK8s.EnsurePod(ctx, k8s.PodRequest{MachineID: mid, Tier: domain.TierStandard})
 		reqURL := gwSrv.URL + "/ws/terminal?ticket=" + signedTicket + "&action=shutdown"
 		req, _ := http.NewRequestWithContext(ctx, method, reqURL, nil)
@@ -679,4 +710,438 @@ func TestServer_TicketOrbitURLAndMCPTokenFallback(t *testing.T) {
 	if pushedContext["orbit_url"] != "https://orbit.from-ticket.dev" || pushedContext["orbit_mcp_token"] != "omcp_from_ticket_123" {
 		t.Fatalf("unexpected pushedContext: %+v", pushedContext)
 	}
+}
+
+type failingOrchestrator struct {
+	err error
+}
+
+func (f failingOrchestrator) EnsurePod(_ context.Context, _ k8s.PodRequest) (k8s.PodEndpoint, error) {
+	return k8s.PodEndpoint{}, f.err
+}
+func (f failingOrchestrator) WaitPodReady(_ context.Context, _ domain.MachineID, _ k8s.ProgressFunc) (k8s.PodEndpoint, error) {
+	return k8s.PodEndpoint{}, f.err
+}
+func (f failingOrchestrator) DeletePod(_ context.Context, _ domain.MachineID) error {
+	return f.err
+}
+func (f failingOrchestrator) ListActivePods(_ context.Context) ([]k8s.ActivePod, error) {
+	return nil, f.err
+}
+
+func TestServer_SecurityHardening(t *testing.T) {
+	t.Parallel()
+
+	frameCodec, err := protocol.NewFrameCodec()
+	if err != nil {
+		t.Fatalf("NewFrameCodec: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	ticketCodec, err := ticket.NewCodecFromClusterToken(testClusterToken)
+	if err != nil {
+		t.Fatalf("NewCodecFromClusterToken: %v", err)
+	}
+
+	signTicket := func(wsID, sub, login, orbitURL string) string {
+		t.Helper()
+		tok, signErr := ticketCodec.Sign(ticket.Claims{
+			JTI:           "jti_" + wsID + "_" + sub,
+			Issuer:        ticket.ExpectedIssuer,
+			Subject:       sub,
+			WorkspaceID:   wsID,
+			WorkspaceSlug: "acme",
+			UserLogin:     login,
+			Tier:          domain.TierStandard,
+			OrbitURL:      orbitURL,
+			IssuedAt:      now.Unix(),
+			ExpiresAt:     now.Add(60 * time.Second).Unix(),
+		})
+		if signErr != nil {
+			t.Fatalf("Sign ticket: %v", signErr)
+		}
+		return tok
+	}
+
+	t.Run("C1 per-pod auth token sent to pod WS, context, and snapshot endpoints", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			wsAuthHeader      string
+			contextAuthHeader string
+			snapAuthHeader    string
+		)
+		podSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/context":
+				contextAuthHeader = r.Header.Get("Authorization")
+				w.WriteHeader(http.StatusOK)
+				return
+			case "/api/v1/snapshot":
+				snapAuthHeader = r.Header.Get("Authorization")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			wsAuthHeader = r.Header.Get("Authorization")
+			conn, acceptErr := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+			if acceptErr != nil {
+				return
+			}
+			defer func() { _ = conn.CloseNow() }()
+			snap, _ := frameCodec.EncodeSnapshot([]byte("pod-ready"))
+			_ = conn.Write(r.Context(), websocket.MessageBinary, snap)
+			for {
+				if _, _, rErr := conn.Read(r.Context()); rErr != nil {
+					return
+				}
+			}
+		}))
+		defer podSrv.Close()
+
+		fakeK8s := k8s.NewFakePodOrchestrator(10)
+		fakeK8s.SetDefaultWebSocketURL("ws" + strings.TrimPrefix(podSrv.URL, "http") + "/ws")
+
+		srv, err := dispatcher.NewServer(dispatcher.ServerConfig{
+			OrbitURL:     "https://orbit.acme.dev",
+			ClusterToken: testClusterToken,
+			TicketCodec:  ticketCodec,
+			FrameCodec:   frameCodec,
+			Orchestrator: fakeK8s,
+			Now:          func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		gwSrv := httptest.NewServer(srv.Handler())
+		defer gwSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		tok := signTicket("ws_auth", "usr_auth", "alice", "")
+		wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/ws/terminal?ticket=" + tok
+		conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Origin": []string{"https://orbit.acme.dev"}},
+		}) //nolint:bodyclose
+		if err != nil {
+			t.Fatalf("Dial with allowed Origin: %v", err)
+		}
+		for {
+			_, raw, rErr := conn.Read(ctx)
+			if rErr != nil {
+				t.Fatalf("Read snapshot: %v", rErr)
+			}
+			if dec, dErr := frameCodec.Decode(raw); dErr == nil && dec.Type == protocol.FrameSnapshot {
+				break
+			}
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+
+		mid, _ := domain.NewMachineID("ws_auth", "usr_auth")
+		podReq, ok := fakeK8s.LastRequest(mid.PodName())
+		if !ok || len(podReq.AuthToken) != 64 {
+			t.Fatalf("expected 64-hex-char per-pod AuthToken in PodRequest, got (%q, ok=%v)", podReq.AuthToken, ok)
+		}
+		wantHeader := "Bearer " + podReq.AuthToken
+		if wsAuthHeader != wantHeader {
+			t.Fatalf("pod WS Authorization = %q, want %q", wsAuthHeader, wantHeader)
+		}
+		if contextAuthHeader != wantHeader {
+			t.Fatalf("pod /api/v1/context Authorization = %q, want %q", contextAuthHeader, wantHeader)
+		}
+
+		// Trigger shutdown to exercise snapshotPodBestEffort Authorization header.
+		delReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, gwSrv.URL+"/api/v1/sessions/ws_auth/usr_auth", nil)
+		delReq.Header.Set("Authorization", "Bearer "+tok)
+		delResp, err := http.DefaultClient.Do(delReq)
+		if err != nil {
+			t.Fatalf("DELETE session: %v", err)
+		}
+		_ = delResp.Body.Close()
+		if snapAuthHeader != wantHeader {
+			t.Fatalf("pod /api/v1/snapshot Authorization = %q, want %q", snapAuthHeader, wantHeader)
+		}
+	})
+
+	t.Run("C2 cross-tenant and cross-user session deletion returns 403 Forbidden", func(t *testing.T) {
+		t.Parallel()
+
+		fakeK8s := k8s.NewFakePodOrchestrator(10)
+		srv, err := dispatcher.NewServer(dispatcher.ServerConfig{
+			OrbitURL:     "https://orbit.acme.dev",
+			ClusterToken: testClusterToken,
+			TicketCodec:  ticketCodec,
+			FrameCodec:   frameCodec,
+			Orchestrator: fakeK8s,
+			Now:          func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		gwSrv := httptest.NewServer(srv.Handler())
+		defer gwSrv.Close()
+
+		ctx := context.Background()
+		victimMid, _ := domain.NewMachineID("ws_victim", "usr_victim")
+		_, _ = fakeK8s.EnsurePod(ctx, k8s.PodRequest{MachineID: victimMid, Tier: domain.TierStandard})
+
+		sameWsOtherUser := signTicket("ws_victim", "usr_attacker", "mallory", "")
+		otherWsSameUser := signTicket("ws_other", "usr_victim", "mallory", "")
+
+		for _, tc := range []struct {
+			name   string
+			ticket string
+		}{
+			{"same workspace different user", sameWsOtherUser},
+			{"different workspace same user", otherWsSameUser},
+		} {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, gwSrv.URL+"/api/v1/sessions/ws_victim/usr_victim", nil)
+			req.Header.Set("Authorization", "Bearer "+tc.ticket)
+			resp, doErr := http.DefaultClient.Do(req)
+			if doErr != nil {
+				t.Fatalf("%s: %v", tc.name, doErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s: status = %d, want 403", tc.name, resp.StatusCode)
+			}
+		}
+
+		// Victim pod must still be active!
+		active, _ := fakeK8s.ListActivePods(ctx)
+		if len(active) != 1 {
+			t.Fatalf("expected victim pod to remain active after cross-tenant attempts, got %d", len(active))
+		}
+	})
+
+	t.Run("H3 CSWSH Origin rejection, no Origin reflection into ORBIT_URL, no UserLogin fallback", func(t *testing.T) {
+		t.Parallel()
+
+		podSrv := newTestPodWSServer(t, frameCodec)
+		defer podSrv.Close()
+		fakeK8s := k8s.NewFakePodOrchestrator(10)
+		fakeK8s.SetDefaultWebSocketURL("ws" + strings.TrimPrefix(podSrv.URL, "http") + "/ws")
+		fakeOrbit := orbitclient.NewFakeClient()
+		fakeOrbit.FailSubject = "usr_strict"
+
+		srv, err := dispatcher.NewServer(dispatcher.ServerConfig{
+			OrbitURL:     "https://orbit.acme.dev",
+			ClusterToken: testClusterToken,
+			TicketCodec:  ticketCodec,
+			FrameCodec:   frameCodec,
+			Orchestrator: fakeK8s,
+			OrbitClient:  fakeOrbit,
+			Now:          func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		gwSrv := httptest.NewServer(srv.Handler())
+		defer gwSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		tok := signTicket("ws_h3", "usr_strict", "alice", "")
+		wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/ws/terminal?ticket=" + tok
+
+		// Untrusted cross-site Origin MUST be rejected with 403 Forbidden.
+		for _, badOrigin := range []string{"https://evil.example.net", "http://orbit.acme.dev", "http://localhost:3000"} {
+			_, resp, dialErr := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+				HTTPHeader: http.Header{"Origin": []string{badOrigin}},
+			})
+			if dialErr == nil {
+				t.Fatalf("expected Origin %q to be rejected", badOrigin)
+			}
+			if resp != nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusForbidden {
+					t.Fatalf("Origin %q status = %d, want 403", badOrigin, resp.StatusCode)
+				}
+			}
+		}
+
+		// Placeholder OrbitURL server must NEVER reflect Origin header into Pod's ORBIT_URL.
+		placeholderK8s := k8s.NewFakePodOrchestrator(10)
+		placeholderK8s.SetDefaultWebSocketURL("ws" + strings.TrimPrefix(podSrv.URL, "http") + "/ws")
+		placeholderSrv, _ := dispatcher.NewServer(dispatcher.ServerConfig{
+			OrbitURL:     "http://localhost:3000",
+			ClusterToken: testClusterToken,
+			TicketCodec:  ticketCodec,
+			FrameCodec:   frameCodec,
+			Orchestrator: placeholderK8s,
+			OrbitClient:  fakeOrbit,
+			Now:          func() time.Time { return now },
+		})
+		pGw := httptest.NewServer(placeholderSrv.Handler())
+		defer pGw.Close()
+
+		pWSURL := "ws" + strings.TrimPrefix(pGw.URL, "http") + "/ws/terminal?ticket=" + tok
+		conn, _, err := websocket.Dial(ctx, pWSURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Origin": []string{"http://localhost:9999"}},
+		}) //nolint:bodyclose
+		if err != nil {
+			t.Fatalf("Dial localhost with localhost Origin: %v", err)
+		}
+		for {
+			_, raw, rErr := conn.Read(ctx)
+			if rErr != nil {
+				break
+			}
+			if dec, dErr := frameCodec.Decode(raw); dErr == nil && dec.Type == protocol.FrameSnapshot {
+				break
+			}
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+
+		mid, _ := domain.NewMachineID("ws_h3", "usr_strict")
+		podReq, ok := placeholderK8s.LastRequest(mid.PodName())
+		if !ok {
+			t.Fatalf("expected PodRequest recorded")
+		}
+		if podReq.OrbitURL != "http://localhost:3000" {
+			t.Fatalf("OrbitURL = %q, want http://localhost:3000 (must not reflect Origin header)", podReq.OrbitURL)
+		}
+		// Because fakeOrbit.FailSubject == "usr_strict" and UserLogin fallback is removed, MCP token must remain empty.
+		if podReq.OrbitMCPToken != "" {
+			t.Fatalf("expected empty OrbitMCPToken when MintCredentials fails for Subject (must not retry with UserLogin), got %q", podReq.OrbitMCPToken)
+		}
+	})
+
+	t.Run("H4 per-user concurrent WebSocket connection limit returns 429", func(t *testing.T) {
+		t.Parallel()
+
+		podSrv := newTestPodWSServer(t, frameCodec)
+		defer podSrv.Close()
+		fakeK8s := k8s.NewFakePodOrchestrator(10)
+		fakeK8s.SetDefaultWebSocketURL("ws" + strings.TrimPrefix(podSrv.URL, "http") + "/ws")
+
+		srv, err := dispatcher.NewServer(dispatcher.ServerConfig{
+			OrbitURL:        "https://orbit.acme.dev",
+			ClusterToken:    testClusterToken,
+			MaxConnsPerUser: 2,
+			TicketCodec:     ticketCodec,
+			FrameCodec:      frameCodec,
+			Orchestrator:    fakeK8s,
+			Now:             func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		gwSrv := httptest.NewServer(srv.Handler())
+		defer gwSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		tok := signTicket("ws_dos", "usr_dos", "alice", "")
+		wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/ws/terminal?ticket=" + tok
+
+		var conns []*websocket.Conn
+		defer func() {
+			for _, c := range conns {
+				_ = c.CloseNow()
+			}
+		}()
+
+		for i := range 2 {
+			c, _, dialErr := websocket.Dial(ctx, wsURL, nil) //nolint:bodyclose
+			if dialErr != nil {
+				t.Fatalf("Dial %d: %v", i+1, dialErr)
+			}
+			conns = append(conns, c)
+			for {
+				_, raw, rErr := c.Read(ctx)
+				if rErr != nil {
+					t.Fatalf("Read snapshot %d: %v", i+1, rErr)
+				}
+				if dec, dErr := frameCodec.Decode(raw); dErr == nil && dec.Type == protocol.FrameSnapshot {
+					break
+				}
+			}
+		}
+
+		// 3rd concurrent connection for the same user MUST be rejected with 429 Too Many Requests.
+		_, resp, err := websocket.Dial(ctx, wsURL, nil)
+		if err == nil {
+			t.Fatalf("expected 3rd concurrent WS connection to fail")
+		}
+		if resp == nil {
+			t.Fatalf("expected HTTP response on 429 rejection, err=%v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("3rd concurrent WS status = %d, want 429", resp.StatusCode)
+		}
+	})
+
+	t.Run("L2 internal orchestrator errors are redacted from HTTP 500 and WS close reasons", func(t *testing.T) {
+		t.Parallel()
+
+		secretErr := errors.New("internal etcd-secret-host:2379 connection refused")
+		srv, err := dispatcher.NewServer(dispatcher.ServerConfig{
+			OrbitURL:     "https://orbit.acme.dev",
+			ClusterToken: testClusterToken,
+			TicketCodec:  ticketCodec,
+			FrameCodec:   frameCodec,
+			Orchestrator: failingOrchestrator{err: secretErr},
+			Now:          func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatalf("NewServer: %v", err)
+		}
+		gwSrv := httptest.NewServer(srv.Handler())
+		defer gwSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// 1. DELETE /api/v1/sessions/... must not leak secretErr
+		delReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, gwSrv.URL+"/api/v1/sessions/ws_err/usr_err", nil)
+		delReq.Header.Set("Authorization", "Bearer "+testClusterToken)
+		delResp, err := http.DefaultClient.Do(delReq)
+		if err != nil {
+			t.Fatalf("DELETE session: %v", err)
+		}
+		var delBody bytes.Buffer
+		_, _ = delBody.ReadFrom(delResp.Body)
+		_ = delResp.Body.Close()
+		if delResp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("DELETE session status = %d, want 500", delResp.StatusCode)
+		}
+		if strings.Contains(delBody.String(), "etcd-secret-host") {
+			t.Fatalf("HTTP 500 leaked internal error: %q", delBody.String())
+		}
+
+		// 2. DELETE /ws/terminal must not leak secretErr
+		tok := signTicket("ws_err", "usr_err", "alice", "")
+		shutReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, gwSrv.URL+"/ws/terminal?ticket="+tok, nil)
+		shutResp, err := http.DefaultClient.Do(shutReq)
+		if err != nil {
+			t.Fatalf("DELETE /ws/terminal: %v", err)
+		}
+		var shutBody bytes.Buffer
+		_, _ = shutBody.ReadFrom(shutResp.Body)
+		_ = shutResp.Body.Close()
+		if shutResp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("DELETE /ws/terminal status = %d, want 500", shutResp.StatusCode)
+		}
+		if strings.Contains(shutBody.String(), "etcd-secret-host") {
+			t.Fatalf("DELETE /ws/terminal 500 leaked internal error: %q", shutBody.String())
+		}
+
+		// 3. WS close reason when EnsurePod fails must not leak secretErr
+		wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/ws/terminal?ticket=" + tok
+		conn, _, err := websocket.Dial(ctx, wsURL, nil) //nolint:bodyclose
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		defer func() { _ = conn.CloseNow() }()
+		_, _, readErr := conn.Read(ctx)
+		if readErr == nil {
+			t.Fatalf("expected WS close error when EnsurePod fails")
+		}
+		if strings.Contains(readErr.Error(), "etcd-secret-host") {
+			t.Fatalf("WS close reason leaked internal error: %q", readErr.Error())
+		}
+	})
 }

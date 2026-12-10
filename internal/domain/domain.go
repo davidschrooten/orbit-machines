@@ -84,15 +84,32 @@ func (m MachineID) ProfileObjectKey() string {
 }
 
 // WIPBundleObjectKey returns the S3/MinIO object key for an idle-evicted WIP git bundle.
+// Unsafe repoIDs containing path separators, traversal sequences, or control characters
+// are deterministically replaced with a safe hash segment to prevent S3 key traversal.
 func (m MachineID) WIPBundleObjectKey(repoID string) string {
-	return fmt.Sprintf("profiles/%s/%s/wip/%s.bundle.tar.zst.enc", m.workspaceID, m.userID, repoID)
+	trimmed := strings.TrimSpace(repoID)
+	if !isSafeIdentifierSegment(trimmed) {
+		sum := sha256.Sum256([]byte(repoID))
+		trimmed = "invalid-" + hex.EncodeToString(sum[:8])
+	}
+	return fmt.Sprintf("profiles/%s/%s/wip/%s.bundle.tar.zst.enc", m.workspaceID, m.userID, trimmed)
+}
+
+// WIPBundleObjectKeyChecked validates repoID and returns the S3/MinIO object key for an
+// idle-evicted WIP git bundle, returning ErrInvalidMachineID if repoID attempts key traversal.
+func (m MachineID) WIPBundleObjectKeyChecked(repoID string) (string, error) {
+	trimmed := strings.TrimSpace(repoID)
+	if !isSafeIdentifierSegment(trimmed) {
+		return "", fmt.Errorf("%w: invalid repository identifier %q", ErrInvalidMachineID, repoID)
+	}
+	return fmt.Sprintf("profiles/%s/%s/wip/%s.bundle.tar.zst.enc", m.workspaceID, m.userID, trimmed), nil
 }
 
 func isSafeIdentifierSegment(s string) bool {
-	if s == "." || s == ".." || strings.Contains(s, "..") {
+	if s == "" || s == "." || s == ".." || strings.Contains(s, "..") {
 		return false
 	}
-	return !strings.ContainsAny(s, "/\\\x00")
+	return !strings.ContainsAny(s, "/\\\x00\r\n")
 }
 
 func sanitizeDNSFragment(raw string) (cleaned string, lossless bool) {

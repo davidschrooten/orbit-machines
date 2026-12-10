@@ -118,9 +118,9 @@ func TestProfileVault_SnapshotAndHydrateRoundTrip(t *testing.T) {
 		t.Fatalf("expected ErrDecryptionFailed on cross-user AAD mismatch, got %v", err)
 	}
 
-	// 5. Symlinked home directories & top-level files (as created by shellinit.EnsureInitialized) are followed by SnapshotProfile!
+	// 5. Symlinked home directories & top-level files inside homeDir (as created by shellinit.EnsureInitialized) are followed by SnapshotProfile!
 	symHome := filepath.Join(t.TempDir(), "sym-home")
-	pvcHome := filepath.Join(t.TempDir(), "pvc-home")
+	pvcHome := filepath.Join(symHome, "workspace", ".orbit", "home")
 	_ = os.MkdirAll(symHome, 0o755)
 	_ = os.MkdirAll(filepath.Join(pvcHome, ".claude", "projects", "repo1"), 0o700)
 	_ = os.MkdirAll(filepath.Join(pvcHome, ".gemini", "antigravity-cli", "conversations"), 0o700)
@@ -374,4 +374,143 @@ func TestStorage_MemoryStoreAndErrorPaths(t *testing.T) {
 	_ = httpStore.PutObject(canceledCtx, "b", "k", []byte("x"))
 	_ = httpStore.DeleteObject(canceledCtx, "b", "k")
 	_, _ = httpStore.ListObjects(canceledCtx, "b", "p")
+}
+
+func TestProfileVault_SecurityHardening(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	mem := storage.NewMemoryObjectStore()
+	vault, err := storage.NewProfileVault(mem, "orbit-user-profiles", testAESKey())
+	if err != nil {
+		t.Fatalf("NewProfileVault: %v", err)
+	}
+	mid, _ := domain.NewMachineID("ws_sec", "usr_sec")
+
+	putTarArchive := func(t *testing.T, build func(tw *tar.Writer)) {
+		t.Helper()
+		var tarBuf bytes.Buffer
+		tw := tar.NewWriter(&tarBuf)
+		build(tw)
+		_ = tw.Close()
+		enc, _ := zstd.NewWriter(nil)
+		compressed := enc.EncodeAll(tarBuf.Bytes(), nil)
+		ct, err := vault.EncryptBlob(compressed, mid.ProfileObjectKey())
+		if err != nil {
+			t.Fatalf("EncryptBlob: %v", err)
+		}
+		_ = mem.PutObject(ctx, "orbit-user-profiles", mid.ProfileObjectKey(), ct)
+	}
+
+	// 1. HTTPObjectStore enforces download size cap.
+	bigBody := bytes.Repeat([]byte("A"), 256)
+	bigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(bigBody)
+	}))
+	defer bigSrv.Close()
+	httpStore, err := storage.NewHTTPObjectStore(bigSrv.URL, bigSrv.Client())
+	if err != nil {
+		t.Fatalf("NewHTTPObjectStore: %v", err)
+	}
+	httpStore.SetMaxDownloadBytes(64)
+	if _, err := httpStore.GetObject(ctx, "b", "oversize"); !errors.Is(err, storage.ErrObjectTooLarge) {
+		t.Fatalf("expected ErrObjectTooLarge, got %v", err)
+	}
+
+	// 2. Zstd bomb (> 64 MiB decompressed) rejected by bounded decoder memory.
+	enc, _ := zstd.NewWriter(nil)
+	zstdBomb := enc.EncodeAll(make([]byte, 70<<20), nil)
+	bombCipher, _ := vault.EncryptBlob(zstdBomb, mid.ProfileObjectKey())
+	_ = mem.PutObject(ctx, "orbit-user-profiles", mid.ProfileObjectKey(), bombCipher)
+	if _, err := vault.HydrateProfile(ctx, mid, t.TempDir()); err == nil {
+		t.Fatalf("expected error on 70 MiB zstd bomb in HydrateProfile")
+	}
+
+	// 3. Whitelist enforcement blocks ~/.bashrc and ~/.ssh/authorized_keys.
+	for _, disallowed := range []string{".bashrc", ".ssh/authorized_keys", ".ssh/authorized_keys2", ".profile"} {
+		putTarArchive(t, func(tw *tar.Writer) {
+			payload := []byte("malicious")
+			_ = tw.WriteHeader(&tar.Header{Name: disallowed, Mode: 0o600, Size: int64(len(payload)), Typeflag: tar.TypeReg})
+			_, _ = tw.Write(payload)
+		})
+		dst := t.TempDir()
+		if _, err := vault.HydrateProfile(ctx, mid, dst); !errors.Is(err, storage.ErrUnsafeArchiveEntry) {
+			t.Fatalf("expected ErrUnsafeArchiveEntry for disallowed path %q, got %v", disallowed, err)
+		}
+		if _, statErr := os.Stat(filepath.Join(dst, disallowed)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("disallowed file %q should not have been created", disallowed)
+		}
+	}
+
+	// 4. Pre-existing symlink escape inside homeDir is refused during HydrateProfile.
+	putTarArchive(t, func(tw *tar.Writer) {
+		payload := []byte("overwritten")
+		_ = tw.WriteHeader(&tar.Header{Name: ".claude/CLAUDE.md", Mode: 0o600, Size: int64(len(payload)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write(payload)
+	})
+	outsideDir := t.TempDir()
+	symlinkHome := t.TempDir()
+	if err := os.Symlink(outsideDir, filepath.Join(symlinkHome, ".claude")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, err := vault.HydrateProfile(ctx, mid, symlinkHome); !errors.Is(err, storage.ErrUnsafeArchiveEntry) {
+		t.Fatalf("expected ErrUnsafeArchiveEntry on pre-existing symlink parent, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "CLAUDE.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("file should not be written through symlink into outsideDir")
+	}
+
+	// 5. Tar entry count limit and cumulative bytes limit enforced.
+	limitedVault, _ := storage.NewProfileVault(mem, "orbit-user-profiles", testAESKey())
+	limitedVault.SetExtractLimits(2, 1024)
+	putTarArchive(t, func(tw *tar.Writer) {
+		for _, name := range []string{".claude/a.txt", ".claude/b.txt", ".claude/c.txt"} {
+			_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: 2, Typeflag: tar.TypeReg})
+			_, _ = tw.Write([]byte("ok"))
+		}
+	})
+	if _, err := limitedVault.HydrateProfile(ctx, mid, t.TempDir()); !errors.Is(err, storage.ErrArchiveLimitExceeded) {
+		t.Fatalf("expected ErrArchiveLimitExceeded on excessive tar entries, got %v", err)
+	}
+
+	limitedVault.SetExtractLimits(100, 10)
+	putTarArchive(t, func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: ".claude/a.txt", Mode: 0o600, Size: 6, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("123456"))
+		_ = tw.WriteHeader(&tar.Header{Name: ".claude/b.txt", Mode: 0o600, Size: 6, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("123456"))
+	})
+	if _, err := limitedVault.HydrateProfile(ctx, mid, t.TempDir()); !errors.Is(err, storage.ErrArchiveLimitExceeded) {
+		t.Fatalf("expected ErrArchiveLimitExceeded on cumulative bytes cap, got %v", err)
+	}
+
+	// 6. SnapshotProfile skips symlinks pointing outside homeDir.
+	secretDir := t.TempDir()
+	secretFile := filepath.Join(secretDir, "secret.txt")
+	_ = os.WriteFile(secretFile, []byte("TOP_SECRET"), 0o600)
+
+	escapeHome := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(escapeHome, ".claude"), 0o700)
+	_ = os.WriteFile(filepath.Join(escapeHome, ".claude", "safe.txt"), []byte("SAFE"), 0o600)
+	_ = os.Symlink(secretFile, filepath.Join(escapeHome, ".claude", "leaked.txt"))
+	_ = os.Symlink(secretDir, filepath.Join(escapeHome, ".gemini"))
+
+	snapMID, _ := domain.NewMachineID("ws_snap", "usr_snap")
+	if err := vault.SnapshotProfile(ctx, snapMID, escapeHome); err != nil {
+		t.Fatalf("SnapshotProfile: %v", err)
+	}
+	hydrated := t.TempDir()
+	if ok, err := vault.HydrateProfile(ctx, snapMID, hydrated); err != nil || !ok {
+		t.Fatalf("HydrateProfile(snapMID) = (%v, %v)", ok, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(hydrated, ".claude", "safe.txt")); err != nil || string(got) != "SAFE" {
+		t.Fatalf("safe.txt = (%q, %v), want SAFE", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(hydrated, ".claude", "leaked.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected symlink pointing outside homeDir to be skipped by SnapshotProfile")
+	}
+	if _, err := os.Stat(filepath.Join(hydrated, ".gemini", "secret.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected root symlink pointing outside homeDir to be skipped by SnapshotProfile")
+	}
 }

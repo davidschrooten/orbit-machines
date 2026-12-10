@@ -29,9 +29,11 @@ const (
 // Bundler detects dirty git repositories, snapshots `git bundle` + uncommitted
 // working tree files to encrypted S3 objects, and restores them on next boot.
 type Bundler struct {
-	vault   *storage.ProfileVault
-	encoder *zstd.Encoder
-	decoder *zstd.Decoder
+	vault           *storage.ProfileVault
+	encoder         *zstd.Encoder
+	decoder         *zstd.Decoder
+	maxTarEntries   int
+	maxExtractBytes int64
 }
 
 // NewBundler validates vault and returns a Bundler.
@@ -40,12 +42,24 @@ func NewBundler(vault *storage.ProfileVault) (*Bundler, error) {
 		return nil, fmt.Errorf("%w: ProfileVault is required", domain.ErrInvalidConfig)
 	}
 	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
-	dec, _ := zstd.NewReader(nil)
+	dec, _ := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(storage.DefaultZstdDecoderMaxMemory))
 	return &Bundler{
-		vault:   vault,
-		encoder: enc,
-		decoder: dec,
+		vault:           vault,
+		encoder:         enc,
+		decoder:         dec,
+		maxTarEntries:   storage.DefaultMaxTarEntries,
+		maxExtractBytes: storage.DefaultMaxExtractBytes,
 	}, nil
+}
+
+// SetExtractLimits overrides the maximum tar entry count and cumulative extracted bytes cap.
+func (b *Bundler) SetExtractLimits(maxEntries int, maxBytes int64) {
+	if maxEntries > 0 {
+		b.maxTarEntries = maxEntries
+	}
+	if maxBytes > 0 {
+		b.maxExtractBytes = maxBytes
+	}
 }
 
 // IsDirty reports whether repoDir has uncommitted changes or untracked files.
@@ -59,8 +73,11 @@ func (b *Bundler) IsDirty(ctx context.Context, repoDir string) (bool, error) {
 
 // HasPendingBundle checks whether an encrypted WIP bundle exists in S3 for (mid, repoID).
 func (b *Bundler) HasPendingBundle(ctx context.Context, mid domain.MachineID, repoID string) (bool, error) {
-	key := mid.WIPBundleObjectKey(repoID)
-	_, err := b.vault.Store().GetObject(ctx, b.vault.Bucket(), key)
+	key, err := mid.WIPBundleObjectKeyChecked(repoID)
+	if err != nil {
+		return false, err
+	}
+	_, err = b.vault.Store().GetObject(ctx, b.vault.Bucket(), key)
 	if errors.Is(err, storage.ErrObjectNotFound) {
 		return false, nil
 	}
@@ -73,6 +90,10 @@ func (b *Bundler) HasPendingBundle(ctx context.Context, mid domain.MachineID, re
 // SnapshotRepo creates an encrypted WIP bundle in S3 if repoDir is dirty.
 // Returns (false, nil) when the repository is clean.
 func (b *Bundler) SnapshotRepo(ctx context.Context, mid domain.MachineID, repoID, repoDir string) (bool, error) {
+	objectKey, err := mid.WIPBundleObjectKeyChecked(repoID)
+	if err != nil {
+		return false, err
+	}
 	dirty, err := b.IsDirty(ctx, repoDir)
 	if err != nil || !dirty {
 		return false, err
@@ -126,7 +147,6 @@ func (b *Bundler) SnapshotRepo(ctx context.Context, mid domain.MachineID, repoID
 	_ = tw.Close()
 
 	compressed := b.encoder.EncodeAll(tarBuf.Bytes(), nil)
-	objectKey := mid.WIPBundleObjectKey(repoID)
 	encrypted, _ := b.vault.EncryptBlob(compressed, objectKey)
 	if err := b.vault.Store().PutObject(ctx, b.vault.Bucket(), objectKey, encrypted); err != nil {
 		return false, err
@@ -137,7 +157,10 @@ func (b *Bundler) SnapshotRepo(ctx context.Context, mid domain.MachineID, repoID
 // RestoreRepo downloads, decrypts, unbundles git refs, and extracts dirty working tree
 // files into repoDir, then deletes the consumed bundle from S3.
 func (b *Bundler) RestoreRepo(ctx context.Context, mid domain.MachineID, repoID, repoDir string) (bool, error) {
-	objectKey := mid.WIPBundleObjectKey(repoID)
+	objectKey, err := mid.WIPBundleObjectKeyChecked(repoID)
+	if err != nil {
+		return false, err
+	}
 	encrypted, err := b.vault.Store().GetObject(ctx, b.vault.Bucket(), objectKey)
 	if errors.Is(err, storage.ErrObjectNotFound) {
 		return false, nil
@@ -158,10 +181,21 @@ func (b *Bundler) RestoreRepo(ctx context.Context, mid domain.MachineID, repoID,
 	tmpDir, _ := os.MkdirTemp("", "orbit-wip-restore-*")
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
+	maxEntries := b.maxTarEntries
+	if maxEntries <= 0 {
+		maxEntries = storage.DefaultMaxTarEntries
+	}
+	maxBytes := b.maxExtractBytes
+	if maxBytes <= 0 {
+		maxBytes = storage.DefaultMaxExtractBytes
+	}
+
 	var (
 		bundleBytes []byte
 		headBranch  string
 		files       = make(map[string]extractedFile)
+		entryCount  int
+		totalBytes  int64
 	)
 
 	tr := tar.NewReader(bytes.NewReader(tarBytes))
@@ -173,16 +207,34 @@ func (b *Bundler) RestoreRepo(ctx context.Context, mid domain.MachineID, repoID,
 		if err != nil {
 			return false, err
 		}
+		entryCount++
+		if entryCount > maxEntries {
+			return false, fmt.Errorf("%w: wip tar entry count exceeds limit %d", storage.ErrArchiveLimitExceeded, maxEntries)
+		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		content, _ := io.ReadAll(io.LimitReader(tr, 64<<20))
+		if hdr.Size < 0 || totalBytes+hdr.Size > maxBytes {
+			return false, fmt.Errorf("%w: wip archive exceeds limit %d bytes", storage.ErrArchiveLimitExceeded, maxBytes)
+		}
+		remaining := maxBytes - totalBytes
+		content, readErr := io.ReadAll(io.LimitReader(tr, remaining+1))
+		if readErr != nil {
+			return false, readErr
+		}
+		if int64(len(content)) > remaining {
+			return false, fmt.Errorf("%w: wip archive exceeds limit %d bytes", storage.ErrArchiveLimitExceeded, maxBytes)
+		}
+		totalBytes += int64(len(content))
 
 		switch {
 		case hdr.Name == bundleEntryName:
 			bundleBytes = content
 		case hdr.Name == headEntryName:
 			headBranch = strings.TrimSpace(string(content))
+			if headBranch != "" && (strings.HasPrefix(headBranch, "-") || strings.ContainsAny(headBranch, "\x00\r\n")) {
+				return false, fmt.Errorf("%w: invalid head branch %q", storage.ErrUnsafeArchiveEntry, headBranch)
+			}
 		case strings.HasPrefix(hdr.Name, filesPrefix):
 			rel := strings.TrimPrefix(hdr.Name, filesPrefix)
 			targetPath, err := storage.ResolveSafeExtractPath(repoDir, rel)
@@ -200,14 +252,19 @@ func (b *Bundler) RestoreRepo(ctx context.Context, mid domain.MachineID, repoID,
 	if len(bundleBytes) > 0 {
 		bundlePath := filepath.Join(tmpDir, "repo.bundle")
 		_ = os.WriteFile(bundlePath, bundleBytes, 0o600)
-		_, _ = runGitOutput(ctx, repoDir, "fetch", bundlePath, "refs/heads/*:refs/heads/*")
+		_, _ = runGitOutput(ctx, repoDir, "fetch", "--", bundlePath, "refs/heads/*:refs/heads/*")
 		if headBranch != "" {
-			_, _ = runGitOutput(ctx, repoDir, "checkout", "-f", headBranch)
+			_, _ = runGitOutput(ctx, repoDir, "switch", "-f", "--", headBranch)
 		}
 	}
 
 	for targetPath, f := range files {
-		_ = os.MkdirAll(filepath.Dir(targetPath), 0o755)
+		if err := storage.VerifyNoSymlinksInPath(repoDir, targetPath); err != nil {
+			return false, err
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			return false, err
+		}
 		if err := os.WriteFile(targetPath, f.data, f.mode); err != nil {
 			return false, err
 		}
