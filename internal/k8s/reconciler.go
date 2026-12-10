@@ -20,6 +20,7 @@ import (
 // Kubernetes label and annotation keys used on Orbit Machine Pods.
 const (
 	LabelAppName      = "app.kubernetes.io/name"
+	LabelAppComponent = "app.kubernetes.io/component"
 	LabelManagedBy    = "app.kubernetes.io/managed-by"
 	LabelWorkspaceID  = "orbit.app/workspace-id"
 	LabelUserID       = "orbit.app/user-id"
@@ -46,6 +47,7 @@ type PodRequest struct {
 	UserEmail               string
 	Tier                    domain.ResourceTier
 	ProfileEncryptionKeyHex string
+	AuthToken               string
 	OrbitURL                string
 	OrbitMCPToken           string
 	RepositoriesJSON        string
@@ -254,6 +256,9 @@ func BuildPodManifest(cfg ManifestConfig, req PodRequest) PodManifest {
 	if req.ProfileEncryptionKeyHex != "" {
 		env = append(env, EnvVar{Name: "ORBIT_MACHINED_PROFILE_ENCRYPTION_KEY", Value: req.ProfileEncryptionKeyHex})
 	}
+	if req.AuthToken != "" {
+		env = append(env, EnvVar{Name: "ORBIT_MACHINED_AUTH_TOKEN", Value: req.AuthToken})
+	}
 	if req.OrbitURL != "" {
 		env = append(env, EnvVar{Name: "ORBIT_URL", Value: req.OrbitURL})
 	}
@@ -300,6 +305,7 @@ func BuildPodManifest(cfg ManifestConfig, req PodRequest) PodManifest {
 			Namespace: namespace,
 			Labels: map[string]string{
 				LabelAppName:      "orbit-machine",
+				LabelAppComponent: "machine-pod",
 				LabelManagedBy:    "orbit-dispatcher",
 				LabelWorkspaceID:  req.MachineID.WorkspaceID(),
 				LabelUserID:       req.MachineID.UserID(),
@@ -512,6 +518,7 @@ func (o *HTTPPodOrchestrator) ensurePVC(ctx context.Context, req PodRequest, pvc
 			Namespace: o.manifestCfg.Namespace,
 			Labels: map[string]string{
 				LabelAppName:      "orbit-machine",
+				LabelAppComponent: "machine-pod",
 				LabelManagedBy:    "orbit-dispatcher",
 				LabelWorkspaceID:  req.MachineID.WorkspaceID(),
 				LabelUserID:       req.MachineID.UserID(),
@@ -702,6 +709,7 @@ type FakePodOrchestrator struct {
 	defaultWSURL      string
 	pods              map[string]ActivePod
 	wsURLs            map[string]string
+	requests          map[string]PodRequest
 }
 
 // NewFakePodOrchestrator creates an in-memory FakePodOrchestrator with the given capacity limit.
@@ -714,7 +722,16 @@ func NewFakePodOrchestrator(maxConcurrentPods int) *FakePodOrchestrator {
 		defaultWSURL:      "ws://127.0.0.1:8080/ws",
 		pods:              make(map[string]ActivePod),
 		wsURLs:            make(map[string]string),
+		requests:          make(map[string]PodRequest),
 	}
+}
+
+// LastRequest returns the most recent PodRequest passed to EnsurePod for podName.
+func (f *FakePodOrchestrator) LastRequest(podName string) (PodRequest, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	req, ok := f.requests[podName]
+	return req, ok
 }
 
 // SetDefaultWebSocketURL overrides the WebSocket URL returned by WaitPodReady for newly created fake Pods.
@@ -730,6 +747,7 @@ func (f *FakePodOrchestrator) EnsurePod(_ context.Context, req PodRequest) (PodE
 	defer f.mu.Unlock()
 
 	podName := req.MachineID.PodName()
+	f.requests[podName] = req
 	tier := req.Tier
 	if tier == "" {
 		tier = domain.TierStandard

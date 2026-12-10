@@ -3,9 +3,12 @@ package tui
 import (
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,7 +16,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/coder/websocket"
 	"github.com/davidschrooten/orbit-machines/internal/domain"
@@ -24,6 +29,26 @@ import (
 const (
 	defaultWSReadLimit       = 64 << 20 // 64 MiB
 	defaultKeepaliveInterval = 20 * time.Second
+	defaultMaxActiveTabs     = 16
+	maxUploadBytes           = 50 << 20 // 50 MiB
+	maxContextBodyBytes      = 1 << 20  // 1 MiB
+)
+
+var (
+	errMaxTabsReached = errors.New("maximum active tabs limit reached")
+
+	forbiddenUploadNames = map[string]struct{}{
+		".envrc":        {},
+		".mcp.json":     {},
+		".git":          {},
+		".orbit":        {},
+		".bashrc":       {},
+		".bash_profile": {},
+		".profile":      {},
+		".zshrc":        {},
+		".zprofile":     {},
+		".ssh":          {},
+	}
 )
 
 // ShellSpawnerFunc spawns an interactive PTY shell pane for the given tab ID.
@@ -46,6 +71,8 @@ type WSServerConfig struct {
 	Compositor        *Compositor
 	ShellSpawner      ShellSpawnerFunc
 	WorkspaceDir      string
+	AuthToken         string
+	MaxActiveTabs     int           // Defaults to 16
 	TickInterval      time.Duration // Defaults to 16ms (~60fps)
 	KeepaliveInterval time.Duration // Defaults to 20s
 	OnActivity        func()
@@ -63,6 +90,13 @@ func WithWorkspaceDir(dir string) WSServerOption {
 			s.workspaceDir = trimmed
 			s.persistTabs = true
 		}
+	}
+}
+
+// WithAuthToken sets the shared Bearer token required on Pod API and WebSocket endpoints.
+func WithAuthToken(token string) WSServerOption {
+	return func(s *WSServer) {
+		s.authToken = strings.TrimSpace(token)
 	}
 }
 
@@ -94,6 +128,8 @@ type WSServer struct {
 	comp              *Compositor
 	shellSpawner      ShellSpawnerFunc
 	workspaceDir      string
+	authToken         string
+	maxActiveTabs     int
 	persistTabs       bool
 	codec             *protocol.FrameCodec
 	tickInterval      time.Duration
@@ -122,6 +158,10 @@ func NewWSServer(cfg WSServerConfig, opts ...WSServerOption) (*WSServer, error) 
 	if keepalive <= 0 {
 		keepalive = defaultKeepaliveInterval
 	}
+	maxTabs := cfg.MaxActiveTabs
+	if maxTabs <= 0 {
+		maxTabs = defaultMaxActiveTabs
+	}
 	wsDir := strings.TrimSpace(cfg.WorkspaceDir)
 	persistTabs := wsDir != ""
 	if wsDir == "" {
@@ -138,6 +178,8 @@ func NewWSServer(cfg WSServerConfig, opts ...WSServerOption) (*WSServer, error) 
 		comp:              cfg.Compositor,
 		shellSpawner:      cfg.ShellSpawner,
 		workspaceDir:      wsDir,
+		authToken:         strings.TrimSpace(cfg.AuthToken),
+		maxActiveTabs:     maxTabs,
 		persistTabs:       persistTabs,
 		codec:             codec,
 		tickInterval:      tick,
@@ -163,13 +205,62 @@ func NewWSServer(cfg WSServerConfig, opts ...WSServerOption) (*WSServer, error) 
 func (s *WSServer) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("GET /ws", s.handleWS)
-	mux.HandleFunc("GET /api/v1/tabs", s.handleListTabs)
-	mux.HandleFunc("DELETE /api/v1/tabs/{tab_id}", s.handleDeleteTab)
-	mux.HandleFunc("POST /api/v1/context", s.handleUpdateContext)
-	mux.HandleFunc("POST /api/v1/snapshot", s.handleSnapshot)
-	mux.HandleFunc("POST /api/v1/upload", s.handleUpload)
+	mux.HandleFunc("GET /ws", s.requireAuth(s.handleWS))
+	mux.HandleFunc("GET /api/v1/tabs", s.requireAuth(s.handleListTabs))
+	mux.HandleFunc("DELETE /api/v1/tabs/{tab_id}", s.requireAuth(s.handleDeleteTab))
+	mux.HandleFunc("POST /api/v1/context", s.requireAuth(s.handleUpdateContext))
+	mux.HandleFunc("POST /api/v1/snapshot", s.requireSnapshotAuth(s.handleSnapshot))
+	mux.HandleFunc("POST /api/v1/upload", s.requireAuth(s.handleUpload))
 	return mux
+}
+
+func (s *WSServer) hasValidBearer(r *http.Request) bool {
+	if s.authToken == "" {
+		return true
+	}
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	const prefix = "Bearer "
+	if !strings.HasPrefix(auth, prefix) {
+		return false
+	}
+	got := strings.TrimSpace(auth[len(prefix):])
+	if got == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) == 1
+}
+
+func (s *WSServer) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.hasValidBearer(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *WSServer) requireSnapshotAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if isLoopbackRemoteAddr(r.RemoteAddr) {
+			next(w, r)
+			return
+		}
+		if s.authToken != "" && s.hasValidBearer(r) {
+			next(w, r)
+			return
+		}
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}
+}
+
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ActiveTabIDs returns all active and persisted tab IDs sorted by numeric suffix ("tab-1", "tab-2", ...).
@@ -303,13 +394,13 @@ func (s *WSServer) handleDeleteTab(w http.ResponseWriter, r *http.Request) {
 
 func (s *WSServer) handleUpdateContext(w http.ResponseWriter, r *http.Request) {
 	var req ContextUpdateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxContextBodyBytes)).Decode(&req); err != nil {
 		http.Error(w, "invalid json payload", http.StatusBadRequest)
 		return
 	}
 	if s.onContextUpdate != nil {
 		if err := s.onContextUpdate(req); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, "context update failed", http.StatusInternalServerError)
 			return
 		}
 	}
@@ -325,7 +416,7 @@ func (s *WSServer) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	if s.onSnapshot != nil {
 		snapRepos, err := s.onSnapshot(r.Context())
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, "snapshot failed", http.StatusInternalServerError)
 			return
 		}
 		repos = snapRepos
@@ -339,25 +430,41 @@ func (s *WSServer) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *WSServer) handleUpload(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	var uploaded []string
 
 	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(defaultWSReadLimit); err != nil || r.MultipartForm == nil {
+		if err := r.ParseMultipartForm(32 << 20); err != nil || r.MultipartForm == nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				http.Error(w, "upload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "invalid multipart form", http.StatusBadRequest)
 			return
 		}
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
+
 		for _, headers := range r.MultipartForm.File {
 			for _, fh := range headers {
 				f, err := fh.Open()
 				if err != nil {
 					continue
 				}
-				data, _ := io.ReadAll(f)
+				data, readErr := io.ReadAll(io.LimitReader(f, maxUploadBytes+1))
 				_ = f.Close()
+				if readErr != nil {
+					http.Error(w, "failed to read uploaded file", http.StatusBadRequest)
+					return
+				}
+				if int64(len(data)) > maxUploadBytes {
+					http.Error(w, "upload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+					return
+				}
 				destPath, saveErr := s.saveUploadedFile(fh.Filename, data)
 				if saveErr != nil {
-					http.Error(w, saveErr.Error(), http.StatusBadRequest)
+					http.Error(w, "invalid uploaded file", http.StatusBadRequest)
 					return
 				}
 				uploaded = append(uploaded, destPath)
@@ -368,15 +475,32 @@ func (s *WSServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		body, _ := io.ReadAll(io.LimitReader(r.Body, defaultWSReadLimit))
+		body, readErr := io.ReadAll(io.LimitReader(r.Body, maxUploadBytes+1))
+		if readErr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(readErr, &maxErr) {
+				http.Error(w, "upload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "failed to read upload payload", http.StatusBadRequest)
+			return
+		}
+		if int64(len(body)) > maxUploadBytes {
+			http.Error(w, "upload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+			return
+		}
 		name, data, err := protocol.DecodeUploadPayload(body)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, "invalid upload payload", http.StatusBadRequest)
+			return
+		}
+		if int64(len(data)) > maxUploadBytes {
+			http.Error(w, "upload exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
 			return
 		}
 		destPath, err := s.saveUploadedFile(name, data)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			http.Error(w, "invalid uploaded file", http.StatusBadRequest)
 			return
 		}
 		uploaded = append(uploaded, destPath)
@@ -390,15 +514,26 @@ func (s *WSServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 }
 
 func sanitizeUploadFilename(name string) (string, error) {
+	for _, r := range name {
+		if r == 0 || r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return "", fmt.Errorf("%w: upload filename contains control characters", domain.ErrInvalidConfig)
+		}
+	}
 	trimmed := strings.TrimSpace(strings.ReplaceAll(name, "\\", "/"))
 	safeName := filepath.Base(filepath.Clean(trimmed))
 	if trimmed == "" || safeName == "." || safeName == ".." || safeName == "/" {
 		return "", fmt.Errorf("%w: invalid upload filename %q", domain.ErrInvalidConfig, name)
 	}
+	if _, forbidden := forbiddenUploadNames[strings.ToLower(safeName)]; forbidden {
+		return "", fmt.Errorf("%w: upload filename %q is not allowed", domain.ErrInvalidConfig, safeName)
+	}
 	return safeName, nil
 }
 
 func (s *WSServer) saveUploadedFile(name string, data []byte) (string, error) {
+	if int64(len(data)) > maxUploadBytes {
+		return "", fmt.Errorf("%w: upload exceeds maximum size", domain.ErrInvalidConfig)
+	}
 	safeName, err := sanitizeUploadFilename(name)
 	if err != nil {
 		return "", err
@@ -407,10 +542,52 @@ func (s *WSServer) saveUploadedFile(name string, data []byte) (string, error) {
 		return "", fmt.Errorf("creating workspace directory: %w", err)
 	}
 	destPath := filepath.Join(s.workspaceDir, safeName)
-	if err := os.WriteFile(destPath, data, 0o644); err != nil {
-		return "", fmt.Errorf("writing uploaded file: %w", err)
+	if info, statErr := os.Lstat(destPath); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: refusing to overwrite symlink %q", domain.ErrInvalidConfig, safeName)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("%w: destination %q is a directory", domain.ErrInvalidConfig, safeName)
+		}
+	} else if !os.IsNotExist(statErr) {
+		return "", fmt.Errorf("checking upload destination: %w", statErr)
+	}
+	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return "", fmt.Errorf("opening uploaded file: %w", err)
+	}
+	_, writeErr := f.Write(data)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", fmt.Errorf("writing uploaded file: %w", writeErr)
+	}
+	if closeErr != nil {
+		return "", fmt.Errorf("closing uploaded file: %w", closeErr)
 	}
 	return destPath, nil
+}
+
+func stripTerminalControlChars(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inEsc := false
+	for _, r := range s {
+		if r == 0x1b {
+			inEsc = true
+			continue
+		}
+		if inEsc {
+			if (r >= 0x40 && r <= 0x7e) || r == 0x07 {
+				inEsc = false
+			}
+			continue
+		}
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func (s *WSServer) handleFileUploadFrame(ctx context.Context, client *wsClient, payload []byte) {
@@ -422,8 +599,9 @@ func (s *WSServer) handleFileUploadFrame(ctx context.Context, client *wsClient, 
 	if err != nil {
 		return
 	}
-	safeName := filepath.Base(destPath)
-	statusLine := fmt.Sprintf("\r\n\x1b[32m✓ Uploaded %s (%d bytes) to %s\x1b[0m\r\n", safeName, len(data), destPath)
+	safeName := stripTerminalControlChars(filepath.Base(destPath))
+	safePath := stripTerminalControlChars(destPath)
+	statusLine := fmt.Sprintf("\r\n\x1b[32m✓ Uploaded %s (%d bytes) to %s\x1b[0m\r\n", safeName, len(data), safePath)
 	if diffBytes, encErr := s.codec.EncodeDiff([]byte(statusLine)); encErr == nil {
 		_ = client.WriteBinary(ctx, diffBytes)
 	}
@@ -513,7 +691,11 @@ func (s *WSServer) handleShellWS(r *http.Request, client *wsClient) {
 
 	ts, created, err := s.getOrSpawnTab(tabID)
 	if err != nil {
-		_ = client.conn.Close(websocket.StatusInternalError, err.Error())
+		reason := "unable to start terminal session"
+		if errors.Is(err, errMaxTabsReached) {
+			reason = "maximum active tabs reached"
+		}
+		_ = client.conn.Close(websocket.StatusInternalError, reason)
 		return
 	}
 
@@ -624,6 +806,22 @@ func (s *WSServer) getOrSpawnTab(tabID string) (*tabSession, bool, error) {
 		}
 		_ = existing.pane.Close()
 		delete(s.tabs, tabID)
+	}
+
+	activeCount := 0
+	for id, existingTab := range s.tabs {
+		if existingTab == nil || existingTab.pane.Exited() {
+			if existingTab != nil {
+				_ = existingTab.pane.Close()
+			}
+			delete(s.tabs, id)
+			continue
+		}
+		activeCount++
+	}
+	if activeCount >= s.maxActiveTabs {
+		s.mu.Unlock()
+		return nil, false, fmt.Errorf("%w (%d)", errMaxTabsReached, s.maxActiveTabs)
 	}
 
 	var savedScrollback []byte

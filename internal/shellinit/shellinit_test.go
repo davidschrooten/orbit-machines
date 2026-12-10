@@ -80,15 +80,15 @@ func TestEnsureInitialized_WritesStarshipJetpackDirenvAndWelcomeBashrc(t *testin
 		t.Fatalf("expected legacy starship.toml to be upgraded to jetpack preset")
 	}
 
-	// Verify direnv.toml whitelists /home/orbit/workspace and workDir
+	// Verify direnv.toml does NOT blanket-whitelist /home/orbit/workspace or workDir prefixes
 	direnvPath := filepath.Join(homeDir, ".config", "direnv", "direnv.toml")
 	direnvBytes, err := os.ReadFile(direnvPath)
 	if err != nil {
 		t.Fatalf("ReadFile(direnv.toml): %v", err)
 	}
 	direnvStr := string(direnvBytes)
-	if !strings.Contains(direnvStr, "[whitelist]") || !strings.Contains(direnvStr, "/home/orbit/workspace") || !strings.Contains(direnvStr, workDir) {
-		t.Errorf("unexpected direnv.toml:\n%s", direnvStr)
+	if !strings.Contains(direnvStr, "[whitelist]") || strings.Contains(direnvStr, "/home/orbit/workspace") || strings.Contains(direnvStr, workDir) || strings.Contains(direnvStr, "prefix") {
+		t.Errorf("expected direnv.toml to avoid blanket workspace prefix whitelisting, got:\n%s", direnvStr)
 	}
 
 	// Verify .bashrc and .bash_profile contain direnv hook, starship init, env.sh sourcing, and welcome banner

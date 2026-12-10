@@ -903,3 +903,277 @@ func TestWSServer_CrossDeviceAndReloadPersistentTabSessions(t *testing.T) {
 		t.Fatalf("expected restored scrollback for tab-2 after restart, got %q", string(restartSnap.Data))
 	}
 }
+
+func TestWSServer_SecurityHardening(t *testing.T) {
+	t.Parallel()
+
+	const podSecret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+	t.Run("C1 AuthToken enforces Bearer auth on API/WS, keeps healthz open, and restricts snapshot to loopback or Bearer", func(t *testing.T) {
+		t.Parallel()
+
+		wsSrv, err := tui.NewWSServer(tui.WSServerConfig{
+			WorkspaceDir: t.TempDir(),
+			AuthToken:    podSecret,
+			ShellSpawner: func(_ context.Context, tabID string, cols, rows int) (*pty.Pane, error) {
+				p := pty.NewVirtualPane(tabID, tabID, cols, rows)
+				p.FeedOutput([]byte("$ "))
+				return p, nil
+			},
+			OnContextUpdate: func(req tui.ContextUpdateRequest) error {
+				if req.OrbitURL == "trigger-secret-error" {
+					return errors.New("internal-secret-db-password")
+				}
+				return nil
+			},
+			OnSnapshot: func(_ context.Context) ([]string, error) {
+				return []string{"orbit"}, nil
+			},
+		}, tui.WithAuthToken(podSecret))
+		if err != nil {
+			t.Fatalf("NewWSServer: %v", err)
+		}
+		defer func() { _ = wsSrv.Close() }()
+
+		handler := wsSrv.Handler()
+		httpSrv := httptest.NewServer(handler)
+		defer httpSrv.Close()
+
+		// 1. /healthz stays open without auth for kubelet probes.
+		hResp, err := http.Get(httpSrv.URL + "/healthz")
+		if err != nil {
+			t.Fatalf("GET /healthz: %v", err)
+		}
+		_ = hResp.Body.Close()
+		if hResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /healthz status = %d, want 200", hResp.StatusCode)
+		}
+
+		// 2. Protected endpoints reject missing or wrong Bearer token with 401.
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/v1/tabs"},
+			{http.MethodDelete, "/api/v1/tabs/tab-1"},
+			{http.MethodPost, "/api/v1/context"},
+			{http.MethodPost, "/api/v1/upload"},
+		} {
+			for _, hdr := range []string{"", "Bearer wrong-token", "Basic dXNlcjpwYXNz"} {
+				req, _ := http.NewRequest(tc.method, httpSrv.URL+tc.path, strings.NewReader("{}"))
+				if hdr != "" {
+					req.Header.Set("Authorization", hdr)
+				}
+				resp, doErr := http.DefaultClient.Do(req)
+				if doErr != nil {
+					t.Fatalf("%s %s (%q): %v", tc.method, tc.path, hdr, doErr)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusUnauthorized {
+					t.Fatalf("%s %s (%q) status = %d, want 401", tc.method, tc.path, hdr, resp.StatusCode)
+				}
+			}
+		}
+
+		// Unauthenticated WS upgrade is rejected with 401.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + "/ws"
+		_, wsResp, dialErr := websocket.Dial(ctx, wsURL, nil)
+		if dialErr == nil {
+			t.Fatalf("expected unauthenticated WS dial to fail")
+		}
+		if wsResp != nil {
+			_ = wsResp.Body.Close()
+			if wsResp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated WS status = %d, want 401", wsResp.StatusCode)
+			}
+		}
+
+		// Authenticated WS upgrade succeeds.
+		conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{"Authorization": []string{"Bearer " + podSecret}},
+		}) //nolint:bodyclose
+		if err != nil {
+			t.Fatalf("authenticated WS dial: %v", err)
+		}
+		_ = conn.Close(websocket.StatusNormalClosure, "ok")
+
+		// 3. /api/v1/snapshot: non-loopback without Bearer -> 401; non-loopback with Bearer -> 200; loopback without Bearer -> 200.
+		for _, tc := range []struct {
+			name       string
+			remoteAddr string
+			auth       string
+			wantCode   int
+		}{
+			{"remote without bearer", "10.244.0.9:54321", "", http.StatusUnauthorized},
+			{"remote with wrong bearer", "10.244.0.9:54321", "Bearer wrong", http.StatusUnauthorized},
+			{"remote with valid bearer", "10.244.0.9:54321", "Bearer " + podSecret, http.StatusOK},
+			{"ipv4 loopback without bearer", "127.0.0.1:54321", "", http.StatusOK},
+			{"ipv6 loopback without bearer", "[::1]:54321", "", http.StatusOK},
+		} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/snapshot", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.auth != "" {
+				req.Header.Set("Authorization", tc.auth)
+			}
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("snapshot %s: status = %d, want %d", tc.name, rec.Code, tc.wantCode)
+			}
+		}
+
+		// 4. L2: OnContextUpdate 500 does not leak raw error string.
+		errPayload, _ := json.Marshal(tui.ContextUpdateRequest{OrbitURL: "trigger-secret-error"})
+		ctxReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, httpSrv.URL+"/api/v1/context", bytes.NewReader(errPayload))
+		ctxReq.Header.Set("Content-Type", "application/json")
+		ctxReq.Header.Set("Authorization", "Bearer "+podSecret)
+		ctxResp, err := http.DefaultClient.Do(ctxReq)
+		if err != nil {
+			t.Fatalf("POST /api/v1/context error case: %v", err)
+		}
+		var ctxBody bytes.Buffer
+		_, _ = ctxBody.ReadFrom(ctxResp.Body)
+		_ = ctxResp.Body.Close()
+		if ctxResp.StatusCode != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want 500", ctxResp.StatusCode)
+		}
+		if strings.Contains(ctxBody.String(), "internal-secret-db-password") {
+			t.Fatalf("context 500 leaked internal error: %q", ctxBody.String())
+		}
+	})
+
+	t.Run("H4 max active tabs cap prevents unbounded PTY spawning", func(t *testing.T) {
+		t.Parallel()
+
+		wsSrv, err := tui.NewWSServer(tui.WSServerConfig{
+			WorkspaceDir:  t.TempDir(),
+			MaxActiveTabs: 2,
+			ShellSpawner: func(_ context.Context, tabID string, cols, rows int) (*pty.Pane, error) {
+				p := pty.NewVirtualPane(tabID, tabID, cols, rows)
+				p.FeedOutput([]byte("ready:" + tabID))
+				return p, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWSServer: %v", err)
+		}
+		defer func() { _ = wsSrv.Close() }()
+
+		httpSrv := httptest.NewServer(wsSrv.Handler())
+		defer httpSrv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		wsBase := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + "/ws"
+
+		for _, tab := range []string{"tab-1", "tab-2"} {
+			c, _, dialErr := websocket.Dial(ctx, wsBase+"?tab="+tab, nil) //nolint:bodyclose
+			if dialErr != nil {
+				t.Fatalf("Dial %s: %v", tab, dialErr)
+			}
+			_, _, readErr := c.Read(ctx)
+			if readErr != nil {
+				t.Fatalf("Read initial snap on %s: %v", tab, readErr)
+			}
+			defer func(conn *websocket.Conn) { _ = conn.CloseNow() }(c)
+		}
+
+		// 3rd tab must be rejected and closed cleanly.
+		c3, _, err := websocket.Dial(ctx, wsBase+"?tab=tab-3", nil) //nolint:bodyclose
+		if err != nil {
+			t.Fatalf("Dial tab-3: %v", err)
+		}
+		defer func() { _ = c3.CloseNow() }()
+		if _, _, readErr := c3.Read(ctx); readErr == nil {
+			t.Fatalf("expected tab-3 connection to close when max active tabs reached")
+		}
+		if len(wsSrv.ActiveTabIDs()) != 2 {
+			t.Fatalf("expected 2 active tabs, got %v", wsSrv.ActiveTabIDs())
+		}
+	})
+
+	t.Run("H6 upload rejects control chars, sensitive dotfiles, symlinks, and oversized bodies", func(t *testing.T) {
+		t.Parallel()
+
+		rootDir := t.TempDir()
+		workspaceDir := filepath.Join(rootDir, "workspace")
+		outsideFile := filepath.Join(rootDir, "outside-secret.txt")
+		if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(outsideFile, []byte("DO_NOT_OVERWRITE"), 0o644); err != nil {
+			t.Fatalf("WriteFile outsideFile: %v", err)
+		}
+		// Place a symlink inside workspace pointing outside workspace.
+		symlinkPath := filepath.Join(workspaceDir, "escape.txt")
+		if err := os.Symlink(outsideFile, symlinkPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		wsSrv, err := tui.NewWSServer(tui.WSServerConfig{
+			WorkspaceDir: workspaceDir,
+			ShellSpawner: func(_ context.Context, tabID string, cols, rows int) (*pty.Pane, error) {
+				return pty.NewVirtualPane(tabID, tabID, cols, rows), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWSServer: %v", err)
+		}
+		defer func() { _ = wsSrv.Close() }()
+
+		httpSrv := httptest.NewServer(wsSrv.Handler())
+		defer httpSrv.Close()
+
+		badNames := []string{
+			"null\x00byte.txt",
+			"ansi\x1b[31mred.txt",
+			"newline\nfile.txt",
+			"del\x7ffile.txt",
+			".envrc",
+			".ENVRC",
+			".mcp.json",
+			".git",
+			".orbit",
+			".bashrc",
+			".profile",
+			".zshrc",
+			".ssh",
+			"nested/path/.envrc",
+			"escape.txt", // pre-existing symlink!
+		}
+
+		for _, badName := range badNames {
+			payload, _ := json.Marshal(protocol.UploadPayload{
+				Name: badName,
+				Data: "aGVsbG8=", // "hello"
+			})
+			resp, postErr := http.Post(httpSrv.URL+"/api/v1/upload", "application/json", bytes.NewReader(payload))
+			if postErr != nil {
+				t.Fatalf("POST upload %q: %v", badName, postErr)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("upload %q status = %d, want 400", badName, resp.StatusCode)
+			}
+		}
+
+		// Verify symlink target outside workspace was NEVER overwritten.
+		gotOutside, err := os.ReadFile(outsideFile)
+		if err != nil || string(gotOutside) != "DO_NOT_OVERWRITE" {
+			t.Fatalf("outsideFile was modified or unreadable: (%q, %v)", gotOutside, err)
+		}
+
+		// Verify oversized (>50 MiB) HTTP upload is rejected with 413 Request Entity Too Large.
+		oversized := bytes.NewReader(make([]byte, (50<<20)+1024))
+		overResp, err := http.Post(httpSrv.URL+"/api/v1/upload", "application/json", oversized)
+		if err != nil {
+			t.Fatalf("POST oversized upload: %v", err)
+		}
+		_ = overResp.Body.Close()
+		if overResp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized upload status = %d, want 413", overResp.StatusCode)
+		}
+	})
+}

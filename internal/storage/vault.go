@@ -29,12 +29,25 @@ import (
 
 // Sentinel errors for object storage and encrypted archives.
 var (
-	ErrObjectNotFound     = errors.New("s3 object not found")
-	ErrDecryptionFailed   = errors.New("profile archive decryption failed")
-	ErrUnsafeArchiveEntry = errors.New("archive entry attempts path traversal")
+	ErrObjectNotFound       = errors.New("s3 object not found")
+	ErrObjectTooLarge       = errors.New("s3 object exceeds maximum download size")
+	ErrDecryptionFailed     = errors.New("profile archive decryption failed")
+	ErrUnsafeArchiveEntry   = errors.New("archive entry attempts path traversal")
+	ErrArchiveLimitExceeded = errors.New("archive exceeds extraction limits")
 )
 
-const magicHeader = "ORBM"
+const (
+	magicHeader = "ORBM"
+
+	// DefaultMaxObjectDownloadBytes bounds HTTP GET downloads from S3/MinIO (256 MiB).
+	DefaultMaxObjectDownloadBytes int64 = 256 << 20
+	// DefaultZstdDecoderMaxMemory bounds zstd decompression memory usage (64 MiB).
+	DefaultZstdDecoderMaxMemory uint64 = 64 << 20
+	// DefaultMaxTarEntries bounds the maximum number of tar headers extracted per archive.
+	DefaultMaxTarEntries = 10_000
+	// DefaultMaxExtractBytes bounds cumulative extracted bytes per archive (256 MiB).
+	DefaultMaxExtractBytes int64 = 256 << 20
+)
 
 // DefaultProfileWhitelist lists user home relative paths synced across ephemeral Pods.
 var DefaultProfileWhitelist = []string{
@@ -135,8 +148,9 @@ func (m *MemoryObjectStore) ListObjects(_ context.Context, bucket, prefix string
 
 // HTTPObjectStore is a path-style S3/MinIO HTTP client.
 type HTTPObjectStore struct {
-	endpoint string
-	client   *http.Client
+	endpoint         string
+	client           *http.Client
+	maxDownloadBytes int64
 }
 
 // NewHTTPObjectStore validates endpoint and constructs an HTTPObjectStore.
@@ -150,9 +164,17 @@ func NewHTTPObjectStore(endpoint string, client *http.Client) (*HTTPObjectStore,
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	return &HTTPObjectStore{
-		endpoint: trimmed,
-		client:   client,
+		endpoint:         trimmed,
+		client:           client,
+		maxDownloadBytes: DefaultMaxObjectDownloadBytes,
 	}, nil
+}
+
+// SetMaxDownloadBytes overrides the per-object HTTP download size limit (primarily for testing).
+func (s *HTTPObjectStore) SetMaxDownloadBytes(limit int64) {
+	if limit > 0 {
+		s.maxDownloadBytes = limit
+	}
 }
 
 // GetObject fetches an object over HTTP GET /{bucket}/{key}.
@@ -173,7 +195,18 @@ func (s *HTTPObjectStore) GetObject(ctx context.Context, bucket, key string) ([]
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("s3 GET %s/%s returned status %d", bucket, key, resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	limit := s.maxDownloadBytes
+	if limit <= 0 {
+		limit = DefaultMaxObjectDownloadBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%w: s3 GET %s/%s exceeded %d bytes", ErrObjectTooLarge, bucket, key, limit)
+	}
+	return data, nil
 }
 
 // PutObject uploads data over HTTP PUT /{bucket}/{key}.
@@ -257,11 +290,14 @@ func (s *HTTPObjectStore) objectURL(bucket, key string) string {
 // ProfileVault encrypts, compresses, and syncs whitelisted user profile directories
 // (and arbitrary encrypted blobs) to S3/MinIO using AES-256-GCM and zstd.
 type ProfileVault struct {
-	store   ObjectStore
-	bucket  string
-	aead    cipher.AEAD
-	encoder *zstd.Encoder
-	decoder *zstd.Decoder
+	store           ObjectStore
+	bucket          string
+	aead            cipher.AEAD
+	encoder         *zstd.Encoder
+	decoder         *zstd.Decoder
+	whitelist       []string
+	maxTarEntries   int
+	maxExtractBytes int64
 }
 
 // NewProfileVault validates dependencies and constructs a ProfileVault with a 32-byte AES-256 key.
@@ -279,15 +315,38 @@ func NewProfileVault(store ObjectStore, bucket string, key []byte) (*ProfileVaul
 	block, _ := aes.NewCipher(key)
 	aead, _ := cipher.NewGCM(block)
 	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
-	dec, _ := zstd.NewReader(nil)
+	dec, _ := zstd.NewReader(nil, zstd.WithDecoderMaxMemory(DefaultZstdDecoderMaxMemory))
+
+	wl := make([]string, len(DefaultProfileWhitelist))
+	copy(wl, DefaultProfileWhitelist)
 
 	return &ProfileVault{
-		store:   store,
-		bucket:  strings.TrimSpace(bucket),
-		aead:    aead,
-		encoder: enc,
-		decoder: dec,
+		store:           store,
+		bucket:          strings.TrimSpace(bucket),
+		aead:            aead,
+		encoder:         enc,
+		decoder:         dec,
+		whitelist:       wl,
+		maxTarEntries:   DefaultMaxTarEntries,
+		maxExtractBytes: DefaultMaxExtractBytes,
 	}, nil
+}
+
+// SetExtractLimits overrides the maximum tar entry count and cumulative extracted bytes cap.
+func (v *ProfileVault) SetExtractLimits(maxEntries int, maxBytes int64) {
+	if maxEntries > 0 {
+		v.maxTarEntries = maxEntries
+	}
+	if maxBytes > 0 {
+		v.maxExtractBytes = maxBytes
+	}
+}
+
+// SetWhitelist overrides the allowed home-relative paths for profile snapshot and hydration.
+func (v *ProfileVault) SetWhitelist(paths []string) {
+	wl := make([]string, len(paths))
+	copy(wl, paths)
+	v.whitelist = wl
 }
 
 // Store returns the underlying ObjectStore.
@@ -325,13 +384,26 @@ func (v *ProfileVault) DecryptBlob(ciphertext []byte, aad string) ([]byte, error
 // SnapshotProfile archives, zstd-compresses, and AES-256-GCM-encrypts whitelisted paths
 // under homeDir and uploads the blob to mid.ProfileObjectKey().
 func (v *ProfileVault) SnapshotProfile(ctx context.Context, mid domain.MachineID, homeDir string) error {
+	cleanHome := filepath.Clean(homeDir)
+	if resolvedHome, err := filepath.EvalSymlinks(cleanHome); err == nil {
+		cleanHome = filepath.Clean(resolvedHome)
+	}
+
+	whitelist := v.whitelist
+	if len(whitelist) == 0 {
+		whitelist = DefaultProfileWhitelist
+	}
+
 	var tarBuf bytes.Buffer
 	tw := tar.NewWriter(&tarBuf)
 
-	for _, relRoot := range DefaultProfileWhitelist {
+	for _, relRoot := range whitelist {
 		absRoot := filepath.Join(homeDir, relRoot)
 		evalRoot, err := filepath.EvalSymlinks(absRoot)
 		if err != nil {
+			continue
+		}
+		if !isPathWithinDir(cleanHome, evalRoot) {
 			continue
 		}
 		info, err := os.Stat(evalRoot)
@@ -339,6 +411,9 @@ func (v *ProfileVault) SnapshotProfile(ctx context.Context, mid domain.MachineID
 			continue
 		}
 		if info.Mode().IsRegular() {
+			if isBlockedProfileEntry(filepath.ToSlash(relRoot)) {
+				continue
+			}
 			data, err := os.ReadFile(evalRoot)
 			if err != nil {
 				return err
@@ -360,10 +435,13 @@ func (v *ProfileVault) SnapshotProfile(ctx context.Context, mid domain.MachineID
 			if walkErr != nil || d.IsDir() {
 				return walkErr
 			}
-			var fileInfo fs.FileInfo
+			var (
+				fileInfo fs.FileInfo
+				readPath = path
+			)
 			if d.Type()&os.ModeSymlink != 0 {
 				resolved, rErr := filepath.EvalSymlinks(path)
-				if rErr != nil {
+				if rErr != nil || !isPathWithinDir(cleanHome, resolved) {
 					return nil
 				}
 				st, sErr := os.Stat(resolved)
@@ -371,6 +449,7 @@ func (v *ProfileVault) SnapshotProfile(ctx context.Context, mid domain.MachineID
 					return nil
 				}
 				fileInfo = st
+				readPath = resolved
 			} else if d.Type().IsRegular() {
 				fileInfo, _ = d.Info()
 			} else {
@@ -384,7 +463,10 @@ func (v *ProfileVault) SnapshotProfile(ctx context.Context, mid domain.MachineID
 				return relErr
 			}
 			archiveName := filepath.ToSlash(filepath.Join(relRoot, subRel))
-			data, err := os.ReadFile(path)
+			if isBlockedProfileEntry(archiveName) {
+				return nil
+			}
+			data, err := os.ReadFile(readPath)
 			if err != nil {
 				return err
 			}
@@ -410,14 +492,79 @@ func (v *ProfileVault) SnapshotProfile(ctx context.Context, mid domain.MachineID
 	return v.store.PutObject(ctx, v.bucket, objectKey, encrypted)
 }
 
+func isPathWithinDir(baseDir, candidate string) bool {
+	cleanBase := filepath.Clean(baseDir)
+	cleanCand := filepath.Clean(candidate)
+	if cleanCand == cleanBase {
+		return true
+	}
+	rel, err := filepath.Rel(cleanBase, cleanCand)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && !filepath.IsAbs(rel)
+}
+
+func isBlockedProfileEntry(slashRel string) bool {
+	cleaned := filepath.ToSlash(filepath.Clean(filepath.FromSlash(slashRel)))
+	return cleaned == ".ssh/authorized_keys" || cleaned == ".ssh/authorized_keys2"
+}
+
+func isAllowedProfileEntry(entryName string, whitelist []string) bool {
+	cleanRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(entryName)))
+	if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") || strings.HasPrefix(cleanRel, "/") {
+		return false
+	}
+	if isBlockedProfileEntry(cleanRel) {
+		return false
+	}
+	for _, allowed := range whitelist {
+		cleanAllowed := filepath.ToSlash(filepath.Clean(filepath.FromSlash(allowed)))
+		if cleanRel == cleanAllowed || strings.HasPrefix(cleanRel, cleanAllowed+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveSafeExtractPath validates that entryName resolves strictly inside baseDir.
 func ResolveSafeExtractPath(baseDir, entryName string) (string, error) {
 	cleanBase := filepath.Clean(baseDir)
 	cleanRel := filepath.Clean(filepath.FromSlash(entryName))
-	if cleanRel == "." || filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+	if cleanRel == "." || filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("%w: %q", ErrUnsafeArchiveEntry, entryName)
 	}
 	return filepath.Join(cleanBase, cleanRel), nil
+}
+
+// VerifyNoSymlinksInPath checks every existing path component between baseDir and targetPath
+// (inclusive of targetPath itself) via os.Lstat, rejecting any symlink to prevent symlink escapes.
+func VerifyNoSymlinksInPath(baseDir, targetPath string) error {
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetPath)
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("%w: %q escapes base directory", ErrUnsafeArchiveEntry, targetPath)
+	}
+	parts := strings.Split(rel, string(os.PathSeparator))
+	cur := cleanBase
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		fi, lErr := os.Lstat(cur)
+		if errors.Is(lErr, os.ErrNotExist) {
+			return nil
+		}
+		if lErr != nil {
+			return lErr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing to traverse or overwrite symlink %q", ErrUnsafeArchiveEntry, cur)
+		}
+	}
+	return nil
 }
 
 // HydrateProfile downloads, decrypts, decompresses, and extracts a user's profile archive into homeDir.
@@ -442,6 +589,24 @@ func (v *ProfileVault) HydrateProfile(ctx context.Context, mid domain.MachineID,
 		return false, fmt.Errorf("decompressing profile archive: %w", err)
 	}
 
+	whitelist := v.whitelist
+	if len(whitelist) == 0 {
+		whitelist = DefaultProfileWhitelist
+	}
+	maxEntries := v.maxTarEntries
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxTarEntries
+	}
+	maxBytes := v.maxExtractBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxExtractBytes
+	}
+
+	var (
+		entryCount int
+		totalBytes int64
+	)
+
 	tr := tar.NewReader(bytes.NewReader(tarBytes))
 	for {
 		hdr, err := tr.Next()
@@ -451,6 +616,10 @@ func (v *ProfileVault) HydrateProfile(ctx context.Context, mid domain.MachineID,
 		if err != nil {
 			return false, err
 		}
+		entryCount++
+		if entryCount > maxEntries {
+			return false, fmt.Errorf("%w: tar entry count exceeds limit %d", ErrArchiveLimitExceeded, maxEntries)
+		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
@@ -459,11 +628,33 @@ func (v *ProfileVault) HydrateProfile(ctx context.Context, mid domain.MachineID,
 		if err != nil {
 			return false, err
 		}
-		_ = os.MkdirAll(filepath.Dir(targetPath), 0o755)
-		if strings.HasPrefix(filepath.ToSlash(hdr.Name), ".ssh/") {
+		if !isAllowedProfileEntry(hdr.Name, whitelist) {
+			return false, fmt.Errorf("%w: %q is not in profile whitelist", ErrUnsafeArchiveEntry, hdr.Name)
+		}
+		if hdr.Size < 0 || totalBytes+hdr.Size > maxBytes {
+			return false, fmt.Errorf("%w: cumulative extracted size exceeds limit %d bytes", ErrArchiveLimitExceeded, maxBytes)
+		}
+
+		remaining := maxBytes - totalBytes
+		content, readErr := io.ReadAll(io.LimitReader(tr, remaining+1))
+		if readErr != nil {
+			return false, readErr
+		}
+		if int64(len(content)) > remaining {
+			return false, fmt.Errorf("%w: cumulative extracted size exceeds limit %d bytes", ErrArchiveLimitExceeded, maxBytes)
+		}
+		totalBytes += int64(len(content))
+
+		if err := VerifyNoSymlinksInPath(homeDir, targetPath); err != nil {
+			return false, err
+		}
+
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			return false, err
+		}
+		if strings.HasPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(hdr.Name))), ".ssh/") {
 			_ = os.Chmod(filepath.Join(homeDir, ".ssh"), 0o700)
 		}
-		content, _ := io.ReadAll(io.LimitReader(tr, 64<<20))
 		mode := fs.FileMode(hdr.Mode) & 0o777
 		if mode == 0 {
 			mode = 0o600

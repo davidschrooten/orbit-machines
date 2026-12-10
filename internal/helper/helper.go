@@ -418,6 +418,9 @@ func (m *Manager) ConfigureGit(name, email, defaultBranch string) error {
 	if name == "" || email == "" {
 		return fmt.Errorf("%w: git user.name and user.email are required", domain.ErrInvalidConfig)
 	}
+	if strings.ContainsAny(name, "\r\n\x00") || strings.ContainsAny(email, "\r\n\x00") || strings.ContainsAny(defaultBranch, "\r\n\x00") {
+		return fmt.Errorf("%w: git config fields must not contain newlines or control characters", domain.ErrInvalidConfig)
+	}
 	if defaultBranch == "" {
 		defaultBranch = "main"
 	}
@@ -573,6 +576,15 @@ func (m *Manager) AddConfigurationNixPackages(packages []string) error {
 	if len(pkgs) == 0 {
 		return nil
 	}
+	normalized := make([]string, 0, len(pkgs))
+	for _, rawPkg := range pkgs {
+		pkg := strings.TrimPrefix(rawPkg, "pkgs.")
+		pkg = strings.TrimPrefix(pkg, "nixpkgs.")
+		if !nixenv.IsValidPackageName(pkg) {
+			return fmt.Errorf("%w: invalid Nix package attribute name %q", domain.ErrInvalidConfig, rawPkg)
+		}
+		normalized = append(normalized, pkg)
+	}
 	m.syncConfigurationNix()
 	homeCfgPath := m.ConfigurationNixPath()
 	data, err := os.ReadFile(homeCfgPath)
@@ -590,9 +602,7 @@ func (m *Manager) AddConfigurationNixPackages(packages []string) error {
 	}
 	idx := strings.LastIndex(content, "];")
 	var addLines strings.Builder
-	for _, pkg := range pkgs {
-		pkg = strings.TrimPrefix(pkg, "pkgs.")
-		pkg = strings.TrimPrefix(pkg, "nixpkgs.")
+	for _, pkg := range normalized {
 		if pkg != "" && !existingSet[pkg] {
 			existingSet[pkg] = true
 			addLines.WriteString("    " + pkg + "\n")
@@ -679,6 +689,9 @@ func (m *Manager) SearchNixPackages(ctx context.Context, query string) ([]NixPac
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, fmt.Errorf("%w: package search query is required", domain.ErrInvalidConfig)
+	}
+	if strings.HasPrefix(query, "-") {
+		return nil, fmt.Errorf("%w: package search query must not start with '-'", domain.ErrInvalidConfig)
 	}
 	return m.nixSearcher(ctx, query)
 }
@@ -865,10 +878,27 @@ func (m *Manager) defaultGitIdentity(st State, orbitCtx OrbitContext) (string, s
 	return login, login + "@users.noreply.orbit.local", "main"
 }
 
+func sanitizeGitConfigValue(val string) string {
+	val = strings.ReplaceAll(val, "\r", "")
+	val = strings.ReplaceAll(val, "\n", "")
+	val = strings.ReplaceAll(val, "\x00", "")
+	return strings.TrimSpace(val)
+}
+
 func formatGitConfig(homeDir, name, email, branch string) string {
-	branch = fallbackStr(branch, "main")
+	homeDir = sanitizeGitConfigValue(homeDir)
+	name = sanitizeGitConfigValue(name)
+	email = sanitizeGitConfigValue(email)
+	branch = fallbackStr(sanitizeGitConfigValue(branch), "main")
 	sshKeyPath := filepath.Join(homeDir, ".ssh", "id_ed25519")
 	knownHostsPath := filepath.Join(homeDir, ".ssh", "known_hosts")
+
+	var safeDirs strings.Builder
+	safeDirs.WriteString("\tdirectory = /home/orbit/workspace/*\n")
+	if wsDir := filepath.Join(homeDir, "workspace"); wsDir != "/home/orbit/workspace" && homeDir != "" {
+		safeDirs.WriteString("\tdirectory = " + wsDir + "/*\n")
+	}
+
 	return fmt.Sprintf(`%s
 [user]
 	name = %s
@@ -878,8 +908,7 @@ func formatGitConfig(homeDir, name, email, branch string) string {
 [pull]
 	rebase = false
 [safe]
-	directory = *
-[core]
+%s[core]
 	sshCommand = ssh -i %s -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=%s
 [url "git@github.com:"]
 	insteadOf = https://github.com/
@@ -890,7 +919,15 @@ func formatGitConfig(homeDir, name, email, branch string) string {
 [url "git@bitbucket.org:"]
 	insteadOf = https://bitbucket.org/
 	insteadOf = http://bitbucket.org/
-`, gitSSHMarker, name, email, branch, sshKeyPath, knownHostsPath)
+`, gitSSHMarker, name, email, branch, safeDirs.String(), sshKeyPath, knownHostsPath)
+}
+
+func validateRepoDirName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || strings.Contains(trimmed, "..") || strings.ContainsAny(trimmed, "/\\\x00\r\n") || filepath.Base(trimmed) != trimmed {
+		return fmt.Errorf("%w: invalid repository directory name %q", domain.ErrInvalidConfig, name)
+	}
+	return nil
 }
 
 // CloneRepositories clones selected (or all) repositories into WorkDir and configures Nix flake auto-loading.
@@ -925,7 +962,10 @@ func (m *Manager) CloneRepositories(ctx context.Context, opts CloneOptions) ([]s
 	var clonedNames []string
 
 	for _, repo := range targets {
-		name := fallbackStr(repo.Name, repoNameFromURL(repo.CloneURL))
+		name := strings.TrimSpace(fallbackStr(repo.Name, repoNameFromURL(repo.CloneURL)))
+		if err := validateRepoDirName(name); err != nil {
+			return clonedNames, err
+		}
 		destDir := filepath.Join(m.workDir, name)
 		authURL := buildAuthenticatedCloneURL(repo)
 
@@ -1003,7 +1043,11 @@ func (m *Manager) InitFlake(ctx context.Context, repoDir string, packages []stri
 				pkgs = appendUnique(pkgs, sp)
 			}
 		} else {
-			pkgs = appendUnique(pkgs, p)
+			cleaned := strings.TrimPrefix(strings.TrimPrefix(p, "pkgs."), "nixpkgs.")
+			if !nixenv.IsValidPackageName(cleaned) {
+				return fmt.Errorf("%w: invalid Nix package name %q", domain.ErrInvalidConfig, p)
+			}
+			pkgs = appendUnique(pkgs, cleaned)
 		}
 	}
 	if len(pkgs) == 0 {
@@ -1925,6 +1969,10 @@ func deriveSSHPublicKey(privPEM string) (string, error) {
 	return "", fmt.Errorf("%w: unsupported SSH private key format", domain.ErrInvalidConfig)
 }
 
+func posixSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 func (m *Manager) writeEnvSh(ctxData OrbitContext) error {
 	var b strings.Builder
 	b.WriteString("# Generated by orbit-helper — sourced by ~/.bashrc\n")
@@ -1932,16 +1980,17 @@ func (m *Manager) writeEnvSh(ctxData OrbitContext) error {
 	knownHostsPath := filepath.Join(m.homeDir, ".ssh", "known_hosts")
 	sshCmd := fmt.Sprintf("ssh -i %s -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=%s", sshKeyPath, knownHostsPath)
 	b.WriteString("export GIT_TERMINAL_PROMPT=0\n")
-	_, _ = fmt.Fprintf(&b, "export GIT_SSH_COMMAND=%q\n", sshCmd)
-	_, _ = fmt.Fprintf(&b, "export XDG_CONFIG_HOME=%q\n", filepath.Join(m.homeDir, ".config"))
-	_, _ = fmt.Fprintf(&b, "export XDG_DATA_HOME=%q\n", filepath.Join(m.homeDir, ".local", "share"))
-	_, _ = fmt.Fprintf(&b, "export XDG_STATE_HOME=%q\n", filepath.Join(m.homeDir, ".local", "state"))
-	_, _ = fmt.Fprintf(&b, "export XDG_CACHE_HOME=%q\n", filepath.Join(m.homeDir, ".cache"))
-	_, _ = fmt.Fprintf(&b, "export HISTFILE=%q\n", filepath.Join(m.homeDir, ".bash_history"))
+	_, _ = fmt.Fprintf(&b, "export GIT_SSH_COMMAND=%s\n", posixSingleQuote(sshCmd))
+	_, _ = fmt.Fprintf(&b, "export XDG_CONFIG_HOME=%s\n", posixSingleQuote(filepath.Join(m.homeDir, ".config")))
+	_, _ = fmt.Fprintf(&b, "export XDG_DATA_HOME=%s\n", posixSingleQuote(filepath.Join(m.homeDir, ".local", "share")))
+	_, _ = fmt.Fprintf(&b, "export XDG_STATE_HOME=%s\n", posixSingleQuote(filepath.Join(m.homeDir, ".local", "state")))
+	_, _ = fmt.Fprintf(&b, "export XDG_CACHE_HOME=%s\n", posixSingleQuote(filepath.Join(m.homeDir, ".cache")))
+	_, _ = fmt.Fprintf(&b, "export HISTFILE=%s\n", posixSingleQuote(filepath.Join(m.homeDir, ".bash_history")))
 	b.WriteString("export HISTSIZE=10000\n")
 	b.WriteString("export HISTFILESIZE=20000\n")
-	_, _ = fmt.Fprintf(&b, "export NPM_CONFIG_PREFIX=%q\n", filepath.Join(m.homeDir, ".local"))
-	_, _ = fmt.Fprintf(&b, "export PATH=\"%s/.local/bin:%s/.nix-profile/bin:$PATH\"\n", m.homeDir, m.homeDir)
+	_, _ = fmt.Fprintf(&b, "export NPM_CONFIG_PREFIX=%s\n", posixSingleQuote(filepath.Join(m.homeDir, ".local")))
+	pathPrefix := filepath.Join(m.homeDir, ".local", "bin") + ":" + filepath.Join(m.homeDir, ".nix-profile", "bin")
+	_, _ = fmt.Fprintf(&b, "export PATH=%s:\"$PATH\"\n", posixSingleQuote(pathPrefix))
 	for _, kv := range [][2]string{
 		{"ORBIT_URL", ctxData.OrbitURL},
 		{"ORBIT_MCP_TOKEN", ctxData.OrbitMCPToken},
@@ -1951,7 +2000,7 @@ func (m *Manager) writeEnvSh(ctxData OrbitContext) error {
 		{"ORBIT_USER_EMAIL", ctxData.UserEmail},
 	} {
 		if kv[1] != "" {
-			_, _ = fmt.Fprintf(&b, "export %s=%q\n", kv[0], kv[1])
+			_, _ = fmt.Fprintf(&b, "export %s=%s\n", kv[0], posixSingleQuote(kv[1]))
 		}
 	}
 	return os.WriteFile(filepath.Join(m.configDir, "env.sh"), []byte(b.String()), 0o600)
@@ -2073,12 +2122,45 @@ func gitEnvForHome(homeDir string) []string {
 	return env
 }
 
+func validateGitCloneURL(rawURL string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.HasPrefix(trimmed, "-") || strings.ContainsAny(trimmed, "\x00\r\n") {
+		return fmt.Errorf("%w: invalid git clone URL %q", domain.ErrInvalidConfig, rawURL)
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasPrefix(lower, "https://"), strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "ssh://"):
+		parsed, err := url.Parse(trimmed)
+		if err != nil || parsed == nil || parsed.Host == "" || strings.HasPrefix(parsed.Hostname(), "-") {
+			return fmt.Errorf("%w: invalid git clone URL %q", domain.ErrInvalidConfig, rawURL)
+		}
+		return nil
+	case strings.HasPrefix(trimmed, "git@"):
+		rest := strings.TrimPrefix(trimmed, "git@")
+		host, repoPath, ok := strings.Cut(rest, ":")
+		if !ok || host == "" || repoPath == "" || strings.HasPrefix(host, "-") || strings.ContainsAny(host, " \t") {
+			return fmt.Errorf("%w: invalid git SSH clone URL %q", domain.ErrInvalidConfig, rawURL)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported git clone URL scheme in %q (must be https://, http://, ssh://, or git@)", domain.ErrInvalidConfig, rawURL)
+	}
+}
+
 func defaultGitClonerWithHome(ctx context.Context, homeDir, cloneURL, destDir, branch string) error {
 	cloneURL = ToSSHCloneURL(cloneURL)
+	if err := validateGitCloneURL(cloneURL); err != nil {
+		return err
+	}
+	branch = strings.TrimSpace(branch)
+	if branch != "" && (strings.HasPrefix(branch, "-") || strings.ContainsAny(branch, "\x00\r\n")) {
+		return fmt.Errorf("%w: invalid git branch name %q", domain.ErrInvalidConfig, branch)
+	}
+
 	gitEnv := gitEnvForHome(homeDir)
 	if _, err := os.Stat(filepath.Join(destDir, ".git")); err == nil {
 		if cloneURL != "" {
-			setURLCmd := exec.CommandContext(ctx, "git", "-C", destDir, "remote", "set-url", "origin", cloneURL)
+			setURLCmd := exec.CommandContext(ctx, "git", "-C", destDir, "remote", "set-url", "origin", "--", cloneURL)
 			setURLCmd.Env = gitEnv
 			_ = setURLCmd.Run()
 		}
@@ -2091,10 +2173,10 @@ func defaultGitClonerWithHome(ctx context.Context, homeDir, cloneURL, destDir, b
 		return err
 	}
 	args := []string{"clone"}
-	if strings.TrimSpace(branch) != "" {
-		args = append(args, "--branch", strings.TrimSpace(branch))
+	if branch != "" {
+		args = append(args, "--branch", branch)
 	}
-	args = append(args, cloneURL, destDir)
+	args = append(args, "--", cloneURL, destDir)
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Env = gitEnv
 	out, err := cmd.CombinedOutput()
@@ -2330,11 +2412,15 @@ func installNixEnvAttr(ctx context.Context, homeDir, attr string) error {
 }
 
 func defaultNixSearcher(ctx context.Context, homeDir, query string) ([]NixPackageResult, error) {
+	query = strings.TrimSpace(query)
+	if strings.HasPrefix(query, "-") {
+		return nil, fmt.Errorf("%w: package search query must not start with '-'", domain.ErrInvalidConfig)
+	}
 	env := toolInstallEnv(homeDir)
 	if nixPath, ok := lookToolBinary(homeDir, "nix"); ok {
 		for _, args := range [][]string{
-			{"--extra-experimental-features", "nix-command flakes", "search", "--impure", "--expr", "import <nixpkgs> {}", query, "--json"},
-			{"--extra-experimental-features", "nix-command flakes", "search", "nixpkgs", query, "--json"},
+			{"--extra-experimental-features", "nix-command flakes", "search", "--json", "--impure", "--expr", "import <nixpkgs> {}", "--", query},
+			{"--extra-experimental-features", "nix-command flakes", "search", "--json", "nixpkgs", "--", query},
 		} {
 			cmd := exec.CommandContext(ctx, nixPath, args...)
 			cmd.Env = env
@@ -2346,7 +2432,7 @@ func defaultNixSearcher(ctx context.Context, homeDir, query string) ([]NixPackag
 		}
 	}
 	if nixEnvPath, ok := lookToolBinary(homeDir, "nix-env"); ok {
-		cmd := exec.CommandContext(ctx, nixEnvPath, "-qaP", "--description", ".*"+query+".*")
+		cmd := exec.CommandContext(ctx, nixEnvPath, "-qaP", "--description", "--", ".*"+query+".*")
 		cmd.Env = env
 		if out, err := cmd.Output(); err == nil && len(bytes.TrimSpace(out)) > 0 {
 			return ParseNixEnvSearchOutput(string(out), query), nil

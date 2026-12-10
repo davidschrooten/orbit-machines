@@ -63,8 +63,8 @@ orbit:
   url: "https://orbit.example.com"
   # Unique cluster identifier registered in Orbit.
   clusterId: "cluster-default"
-  # Shared cluster bearer token (omc_live_...). Ignored when existingSecret is set.
-  clusterToken: "omc_live_default_placeholder_token_32chars"
+  # Shared cluster bearer token (omc_live_...). Must be supplied via --set or orbit.existingSecret in production.
+  clusterToken: ""
   # Ed25519 public key (hex or base64) used to verify Orbit session tickets.
   signingPublicKey: ""
   # Optional Ed25519 private key for cluster-signed artifacts/cache derivations.
@@ -76,8 +76,9 @@ s3:
   # S3/MinIO endpoint URL. When empty and s3.minio.enabled is true, defaults to the in-cluster MinIO service.
   endpoint: ""
   region: "us-east-1"
-  accessKey: "orbit-minio-admin"
-  secretKey: "orbit-minio-secret-key"
+  # S3/MinIO credentials. Must be supplied via --set or orbit.existingSecret in production.
+  accessKey: ""
+  secretKey: ""
   usePathStyle: true
   vaultBucket: "orbit-vaults"
   gitWipBucket: "orbit-git-wip"
@@ -99,5 +100,5 @@ s3:
 networkPolicy:
   # Isolate dynamic machine-pod workloads from lateral pod-to-pod traffic.
   enabled: true
-  # Allow machine-pod egress to the Kubernetes API server if needed.
-  allowClusterAPIServer: true
+  # Allow machine-pod egress to the Kubernetes API server only when explicitly needed.
+  allowClusterAPIServer: false

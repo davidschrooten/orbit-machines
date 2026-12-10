@@ -891,9 +891,10 @@ func ensurePersistentLocalDir(homeDir, workDir string) {
 	_ = os.MkdirAll(filepath.Join(homeLocal, "bin"), 0o755)
 }
 
-func buildDirenvTOML(workDir string) string {
-	const defaultWorkspace = "/home/orbit/workspace"
-	return fmt.Sprintf("[whitelist]\nprefix = [ %q, %q ]\n", defaultWorkspace, filepath.Clean(workDir))
+func buildDirenvTOML(_ string) string {
+	// Do not blanket-whitelist workspace prefixes; repositories must be explicitly
+	// allowed via `direnv allow` to prevent automatic execution of untrusted .envrc files.
+	return "[whitelist]\nexact = []\n"
 }
 
 func buildBashrcBlock(homeDir string) string {

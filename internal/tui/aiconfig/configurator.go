@@ -523,9 +523,32 @@ func writeFileAtomic(targetPath string, content []byte, perm os.FileMode) error 
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmpPath := targetPath + ".tmp"
-	if err := os.WriteFile(tmpPath, content, perm); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".orbit-tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, targetPath)
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if _, err := tmpFile.Write(content); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Chmod(perm); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }

@@ -171,3 +171,97 @@ func TestBundler_CleanDirtySnapshotAndRestoreLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrUnsafeArchiveEntry on zip-slip WIP bundle, got %v", err)
 	}
 }
+
+func TestBundler_SecurityHardening(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	memStore := storage.NewMemoryObjectStore()
+	vault, _ := storage.NewProfileVault(memStore, "orbit-user-profiles", []byte("0123456789abcdef0123456789abcdef"))
+	bundler, _ := gitwip.NewBundler(vault)
+	mid, _ := domain.NewMachineID("ws_sec", "usr_sec")
+
+	putWIPTar := func(t *testing.T, repoID string, build func(tw *tar.Writer)) {
+		t.Helper()
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		build(tw)
+		_ = tw.Close()
+		enc, _ := zstd.NewWriter(nil)
+		key := mid.WIPBundleObjectKey(repoID)
+		ct, _ := vault.EncryptBlob(enc.EncodeAll(buf.Bytes(), nil), key)
+		_ = memStore.PutObject(ctx, "orbit-user-profiles", key, ct)
+	}
+
+	// 1. Unsafe repoID traversal rejected across all Bundler methods.
+	for _, badRepoID := range []string{"../other", "a/b", "a\\b", "..", "", "repo\x00x"} {
+		if _, err := bundler.HasPendingBundle(ctx, mid, badRepoID); !errors.Is(err, domain.ErrInvalidMachineID) {
+			t.Fatalf("HasPendingBundle(%q) err = %v, want ErrInvalidMachineID", badRepoID, err)
+		}
+		if _, err := bundler.SnapshotRepo(ctx, mid, badRepoID, t.TempDir()); !errors.Is(err, domain.ErrInvalidMachineID) {
+			t.Fatalf("SnapshotRepo(%q) err = %v, want ErrInvalidMachineID", badRepoID, err)
+		}
+		if _, err := bundler.RestoreRepo(ctx, mid, badRepoID, t.TempDir()); !errors.Is(err, domain.ErrInvalidMachineID) {
+			t.Fatalf("RestoreRepo(%q) err = %v, want ErrInvalidMachineID", badRepoID, err)
+		}
+	}
+
+	// 2. Zstd bomb (> 64 MiB decompressed) rejected.
+	enc, _ := zstd.NewWriter(nil)
+	bombKey := mid.WIPBundleObjectKey("repo_bomb")
+	bombCipher, _ := vault.EncryptBlob(enc.EncodeAll(make([]byte, 70<<20), nil), bombKey)
+	_ = memStore.PutObject(ctx, "orbit-user-profiles", bombKey, bombCipher)
+	if _, err := bundler.RestoreRepo(ctx, mid, "repo_bomb", t.TempDir()); err == nil {
+		t.Fatalf("expected error on 70 MiB zstd bomb in RestoreRepo")
+	}
+
+	// 3. Branch name starting with '-' rejected against argument injection.
+	putWIPTar(t, "repo_flagbranch", func(tw *tar.Writer) {
+		branch := []byte("--orphan")
+		_ = tw.WriteHeader(&tar.Header{Name: ".orbit-wip/head-branch", Mode: 0o600, Size: int64(len(branch)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write(branch)
+	})
+	if _, err := bundler.RestoreRepo(ctx, mid, "repo_flagbranch", t.TempDir()); !errors.Is(err, storage.ErrUnsafeArchiveEntry) {
+		t.Fatalf("expected ErrUnsafeArchiveEntry for flag-like branch name, got %v", err)
+	}
+
+	// 4. Pre-existing symlink inside repoDir refused during RestoreRepo.
+	putWIPTar(t, "repo_symlink", func(tw *tar.Writer) {
+		data := []byte("pwned")
+		_ = tw.WriteHeader(&tar.Header{Name: "worktree/sub/file.txt", Mode: 0o644, Size: int64(len(data)), Typeflag: tar.TypeReg})
+		_, _ = tw.Write(data)
+	})
+	outsideDir := t.TempDir()
+	targetRepo := t.TempDir()
+	_ = os.Symlink(outsideDir, filepath.Join(targetRepo, "sub"))
+	if _, err := bundler.RestoreRepo(ctx, mid, "repo_symlink", targetRepo); !errors.Is(err, storage.ErrUnsafeArchiveEntry) {
+		t.Fatalf("expected ErrUnsafeArchiveEntry on symlink write in RestoreRepo, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outsideDir, "file.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("file should not have been written outside repoDir via symlink")
+	}
+
+	// 5. Tar entry count limit and cumulative extracted bytes limit enforced.
+	limitedBundler, _ := gitwip.NewBundler(vault)
+	limitedBundler.SetExtractLimits(2, 1024)
+	putWIPTar(t, "repo_many", func(tw *tar.Writer) {
+		for _, n := range []string{"worktree/a", "worktree/b", "worktree/c"} {
+			_ = tw.WriteHeader(&tar.Header{Name: n, Mode: 0o644, Size: 1, Typeflag: tar.TypeReg})
+			_, _ = tw.Write([]byte("x"))
+		}
+	})
+	if _, err := limitedBundler.RestoreRepo(ctx, mid, "repo_many", t.TempDir()); !errors.Is(err, storage.ErrArchiveLimitExceeded) {
+		t.Fatalf("expected ErrArchiveLimitExceeded on too many WIP tar entries, got %v", err)
+	}
+
+	limitedBundler.SetExtractLimits(100, 8)
+	putWIPTar(t, "repo_big", func(tw *tar.Writer) {
+		_ = tw.WriteHeader(&tar.Header{Name: "worktree/a", Mode: 0o644, Size: 5, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("12345"))
+		_ = tw.WriteHeader(&tar.Header{Name: "worktree/b", Mode: 0o644, Size: 5, Typeflag: tar.TypeReg})
+		_, _ = tw.Write([]byte("12345"))
+	})
+	if _, err := limitedBundler.RestoreRepo(ctx, mid, "repo_big", t.TempDir()); !errors.Is(err, storage.ErrArchiveLimitExceeded) {
+		t.Fatalf("expected ErrArchiveLimitExceeded on cumulative bytes cap in RestoreRepo, got %v", err)
+	}
+}

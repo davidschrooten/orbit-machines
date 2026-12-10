@@ -128,3 +128,43 @@ func TestCacheUploader_UploadStorePaths(t *testing.T) {
 		t.Fatalf("expected ErrInvalidStorePath, got %v", err)
 	}
 }
+
+func TestGenerateFlakeNix_RejectsInvalidPackageNames(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{"go_1_24", "golangci-lint", "python3Packages.pip", "g++", "nodePackages.typescript"} {
+		if !nixenv.IsValidPackageName(valid) {
+			t.Errorf("expected IsValidPackageName(%q) = true", valid)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"git ]; (builtins.exec [\"sh\" \"-c\" \"id\"]) [",
+		"foo;bar",
+		"$(id)",
+		"pkg\nnewline",
+		".leadingdot",
+		"trailing.",
+		"double..dot",
+	} {
+		if nixenv.IsValidPackageName(invalid) {
+			t.Errorf("expected IsValidPackageName(%q) = false", invalid)
+		}
+	}
+
+	flake := nixenv.GenerateFlakeNix("desc ${builtins.abort \"x\"}", []string{
+		"go_1_24",
+		"git ]; (builtins.exec [\"id\"]) [",
+		"python3Packages.pip",
+		"bad;pkg",
+	})
+	if !strings.Contains(flake, "pkgs.go_1_24") || !strings.Contains(flake, "pkgs.python3Packages.pip") {
+		t.Fatalf("valid packages missing from flake.nix:\n%s", flake)
+	}
+	if strings.Contains(flake, "builtins.exec") || strings.Contains(flake, "bad;pkg") {
+		t.Fatalf("injected Nix expression leaked into flake.nix:\n%s", flake)
+	}
+	if strings.Contains(flake, `desc ${builtins.abort`) {
+		t.Fatalf("unescaped Nix interpolation leaked into description:\n%s", flake)
+	}
+}

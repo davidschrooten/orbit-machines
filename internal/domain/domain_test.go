@@ -157,3 +157,48 @@ func TestParseResourceTier(t *testing.T) {
 		t.Fatalf("ParseResourceTier(ultra) err = %v, want %v", err, domain.ErrInvalidResourceTier)
 	}
 }
+
+func TestMachineID_WIPBundleObjectKeyTraversalPrevention(t *testing.T) {
+	t.Parallel()
+
+	id, err := domain.NewMachineID("ws_01", "usr_01")
+	if err != nil {
+		t.Fatalf("NewMachineID: %v", err)
+	}
+
+	validKey, err := id.WIPBundleObjectKeyChecked("repo_alpha-1.0")
+	if err != nil {
+		t.Fatalf("WIPBundleObjectKeyChecked valid: %v", err)
+	}
+	wantValid := "profiles/ws_01/usr_01/wip/repo_alpha-1.0.bundle.tar.zst.enc"
+	if validKey != wantValid {
+		t.Fatalf("got %q, want %q", validKey, wantValid)
+	}
+
+	unsafeIDs := []string{
+		"",
+		"   ",
+		".",
+		"..",
+		"../profile",
+		"../../other-user/profile",
+		"sub/repo",
+		`sub\repo`,
+		"repo\x00evil",
+		"repo\nevil",
+	}
+	prefix := "profiles/ws_01/usr_01/wip/"
+	for _, bad := range unsafeIDs {
+		if _, err := id.WIPBundleObjectKeyChecked(bad); !errors.Is(err, domain.ErrInvalidMachineID) {
+			t.Errorf("WIPBundleObjectKeyChecked(%q) err = %v, want ErrInvalidMachineID", bad, err)
+		}
+		sanitized := id.WIPBundleObjectKey(bad)
+		if !strings.HasPrefix(sanitized, prefix) || strings.Contains(sanitized, "..") || strings.ContainsAny(sanitized, "\\\x00\r\n") {
+			t.Errorf("WIPBundleObjectKey(%q) = %q failed traversal sanitization", bad, sanitized)
+		}
+		rest := strings.TrimPrefix(sanitized, prefix)
+		if strings.Contains(rest, "/") {
+			t.Errorf("WIPBundleObjectKey(%q) produced nested path segment %q", bad, sanitized)
+		}
+	}
+}

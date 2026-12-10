@@ -436,3 +436,36 @@ func TestErrorPathsAndEdgeCases(t *testing.T) {
 		t.Fatalf("expected Ask to fail when GetMachineConfig fails")
 	}
 }
+
+func TestWriteFileAtomic_DoesNotFollowPredictableTmpSymlink(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	cfgDir := filepath.Join(homeDir, ".config", "orbit")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+
+	// Pre-create a predictable tui.toml.tmp symlink pointing to a sensitive file outside cfgDir.
+	outsideFile := filepath.Join(t.TempDir(), "sensitive.txt")
+	if err := os.WriteFile(outsideFile, []byte("DO_NOT_OVERWRITE"), 0o600); err != nil {
+		t.Fatalf("WriteFile outsideFile: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(cfgDir, "tui.toml.tmp")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	cfg := aiconfig.New(aiconfig.Options{HomeDir: homeDir, ConfigDir: cfgDir})
+	if err := cfg.UpdateTUIConfig(aiconfig.TUIConfig{Theme: "nord", LeaderKey: "ctrl+space"}); err != nil {
+		t.Fatalf("UpdateTUIConfig: %v", err)
+	}
+
+	gotOutside, err := os.ReadFile(outsideFile)
+	if err != nil || string(gotOutside) != "DO_NOT_OVERWRITE" {
+		t.Fatalf("predictable .tmp symlink target was modified: %q (err=%v)", string(gotOutside), err)
+	}
+	gotTOML, err := os.ReadFile(filepath.Join(cfgDir, "tui.toml"))
+	if err != nil || !strings.Contains(string(gotTOML), `theme = 'nord'`) && !strings.Contains(string(gotTOML), `theme = "nord"`) {
+		t.Fatalf("expected tui.toml to contain nord theme, got:\n%s", string(gotTOML))
+	}
+}
